@@ -1192,7 +1192,8 @@ body {
     font-weight: 600;
     white-space: nowrap;
 }
-.task-badge-status.running { background: var(--primary-light); color: var(--primary); }
+.task-badge-status.running,
+.task-badge-status.browser-downloading { background: var(--primary-light); color: var(--primary); }
 .task-badge-status.paused { background: var(--warning-light); color: var(--warning); }
 .task-badge-status.completed { background: var(--success-light); color: var(--success); }
 .task-badge-status.error { background: var(--danger-light); color: var(--danger); }
@@ -1220,6 +1221,15 @@ body {
     border-radius: var(--radius-full);
     width: 0%;
     transition: width 0.2s ease;
+}
+.task-progress-bar.browser-downloading {
+    background: linear-gradient(90deg, var(--primary) 0%, #38bdf8 50%, var(--primary) 100%);
+    background-size: 200% 100%;
+    animation: task-bar-shimmer 1.6s linear infinite;
+}
+@keyframes task-bar-shimmer {
+    0% { background-position: 100% 0; }
+    100% { background-position: -100% 0; }
 }
 .task-progress-bar.completed { background: var(--success); }
 .task-progress-bar.paused,

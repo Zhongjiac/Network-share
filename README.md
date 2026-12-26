@@ -24,6 +24,7 @@
 - **现代化网盘级 UI（媲美 AList / 阿里云盘）**：
   - 100% 纯本地离线原生 ES6+/CSS3，零外网 CDN 与第三方网络依赖，支持 **浅色 / 深色模式**、列表/网格缩略图切换、拖拽上传与实时搜索；
   - **极速流式直传与断点续传**：全新文件 `PUT` 裸流直传、任务归属隔离（`ownsTarget`）+ `PATCH append` 断点续传、大小自适应分级查重秒传（`≤ 16 MiB` 完整 `SHA-256`、`> 16 MiB` 随机微切片并发比对）；
+  - **浏览器大文件下载进度实时同步**：`> 50 MiB` 大文件依然交由浏览器原生下载器落盘（防内存爆仓、支持熄屏后台下载），同时自动接入内置 `DownloadProgressServer` 通道（复用 `5000-5050` 防火墙端口段，支持 `Range 206` 断点续传），传输中心实时同步服务端已发送字节、进度条、速率与 ETA；不可达时无感降级回 `dufs` 直链；
   - **跨设备共享快贴板**：内置隐藏文件 `.lan-clipboard.json` 实时共享文本与网址；
   - **多媒体画廊预览**：图片、视频、音频与 PDF 原生在线预览，支持键盘/触屏滑动切换；
   - **WebDAV 磁盘挂载**：原生兼容 WebDAV 协议，手机「文件」App 或 Windows 网络驱动器可直接挂载。
@@ -57,6 +58,7 @@ LAN-Fast-Share/
        NetworkScanner.cs       # 毫秒级物理网卡与主路由跃点数识别
        QrCodeGenerator.cs      # 纯原生离线 ISO/IEC 18004 二维码矩阵与位图渲染
        LanNativeServer.cs      # 进程内 CopyFileEx 物理直拷辅助服务（Origin + Token 鉴权）
+       DownloadProgressServer.cs # 轻量流式下载与服务端发送进度追踪通道（支持 Range 206）
        ProcessSupervisor.cs    # Win32 Job Object 托管 dufs.exe（防孤儿进程）
        InstanceCoordinator.cs  # 跨进程实例检测、唤醒与强杀重启协调器
        FirewallHelper.cs       # 防火墙规则检测与 UAC 管理员提权放行

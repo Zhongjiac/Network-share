@@ -66,7 +66,7 @@ namespace LanFastShare {
                     return ok ? 0 : 1;
                 }
                 string msg;
-                bool success = FirewallHelper.ApplyRulesAsAdmin(dufsExe, out msg);
+                bool success = FirewallHelper.ApplyRulesAsAdmin(dufsExe, Application.ExecutablePath, out msg);
                 if (!flagSilent) {
                     MessageBox.Show(msg, success ? "防火墙规则配置成功" : "防火墙规则配置提示",
                         MessageBoxButtons.OK, success ? MessageBoxIcon.Information : MessageBoxIcon.Warning);

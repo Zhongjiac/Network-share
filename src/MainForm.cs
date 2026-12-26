@@ -25,9 +25,11 @@ namespace LanFastShare {
         private readonly ProcessSupervisor supervisor = new ProcessSupervisor();
         private InstanceCoordinator coordinator;
         private LanNativeServer nativeServer;
+        private DownloadProgressServer downloadServer;
 
         private string currentSharedDir;
         private int currentPort;
+        private int currentDownloadPort;
         private int currentHelperPort;
         private string currentToken;
         private List<LanInterfaceInfo> currentInterfaces = new List<LanInterfaceInfo>();
@@ -381,9 +383,10 @@ namespace LanFastShare {
                 /* 停止现有服务组件 */
                 StopCoreServices();
 
-                /* 分配可用主端口与辅助服务端口 */
+                /* 分配可用主端口、下载进度通道端口（优先复用防火墙已放行 5000-5050 段）与回环辅助端口 */
                 currentPort = NetworkScanner.FindAvailablePort(preferredStartPort, 50);
-                currentHelperPort = NetworkScanner.FindAvailablePort(currentPort + 50, 50);
+                currentDownloadPort = FindDownloadPort(currentPort);
+                currentHelperPort = NetworkScanner.FindAvailablePort(Math.Max(currentPort + 50, currentDownloadPort + 1), 50);
                 currentToken = InstanceCoordinator.GenerateRandomToken();
 
                 /* 毫秒级识别真实物理网卡 */
@@ -404,6 +407,10 @@ namespace LanFastShare {
                 nativeServer = new LanNativeServer(currentSharedDir, currentPort, currentHelperPort, currentToken);
                 nativeServer.Start();
 
+                /* 进程内启动全网卡大文件下载进度追踪通道 */
+                downloadServer = new DownloadProgressServer(currentSharedDir, currentPort, currentDownloadPort);
+                downloadServer.Start();
+
                 /* 隐藏黑框启动 dufs.exe 并通过 Job Object 绑定生命周期 */
                 supervisor.StartDufs(dufsExePath, currentSharedDir, webDir, currentPort);
 
@@ -422,6 +429,7 @@ namespace LanFastShare {
                     dufs_pid = dufsPid,
                     dufs_start_ticks = InstanceCoordinator.TryGetProcessStartTicks(dufsPid),
                     dufs_port = currentPort,
+                    download_port = currentDownloadPort,
                     helper_port = currentHelperPort,
                     primary_url = primaryUrl,
                     local_url = "http://127.0.0.1:" + currentPort
@@ -429,8 +437,8 @@ namespace LanFastShare {
 
                 SetStatus("● 服务运行中", Color.FromArgb(22, 163, 74), Color.FromArgb(220, 252, 231));
                 footerStatusLabel.Text = string.Format(
-                    "引擎端口：{0}  |  本机极速直拷 (CopyFileEx)：已就绪 (端口 {1})  |  拖放文件夹可热切换目录",
-                    currentPort, currentHelperPort
+                    "主端口：{0}  |  下载进度通道：{1}  |  本机直拷：{2}  |  拖放文件夹可热切换目录",
+                    currentPort, currentDownloadPort, currentHelperPort
                 );
                 trayIcon.Text = TruncateTrayText("局域网极速快传 - " + primaryUrl);
 
@@ -448,11 +456,23 @@ namespace LanFastShare {
         }
 
         private void StopCoreServices() {
+            if (downloadServer != null) {
+                try { downloadServer.Stop(); } catch (Exception) {}
+                downloadServer = null;
+            }
             if (nativeServer != null) {
                 try { nativeServer.Stop(); } catch (Exception) {}
                 nativeServer = null;
             }
             supervisor.StopDufs();
+        }
+
+        private static int FindDownloadPort(int dufsPort) {
+            /* 优先复用 5000-5050 已放行防火墙端口区间 */
+            for (int p = dufsPort + 1; p <= 5049; p++) {
+                if (NetworkScanner.IsPortAvailable(p)) return p;
+            }
+            return NetworkScanner.FindAvailablePort(dufsPort + 100, 50);
         }
 
         private void WriteServerInfoJson() {
@@ -472,6 +492,7 @@ namespace LanFastShare {
             var payload = new {
                 primary_ip = currentInterfaces[0].Ip,
                 port = currentPort,
+                download_port = currentDownloadPort,
                 helper_port = currentHelperPort,
                 primary_url = currentInterfaces[0].Url,
                 local_url = "http://127.0.0.1:" + currentHelperPort,
@@ -620,7 +641,7 @@ namespace LanFastShare {
                 bool ok;
                 if (FirewallHelper.IsAdministrator()) {
                     string msg;
-                    ok = FirewallHelper.ApplyRulesAsAdmin(dufsExePath, out msg);
+                    ok = FirewallHelper.ApplyRulesAsAdmin(dufsExePath, Application.ExecutablePath, out msg);
                     SafeInvoke(delegate {
                         MessageBox.Show(this, msg, ok ? "防火墙配置成功" : "防火墙配置提示",
                             MessageBoxButtons.OK, ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning);

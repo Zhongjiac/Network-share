@@ -28,6 +28,8 @@ namespace LanFastShare {
         public long dufs_start_ticks { get; set; }
         /** dufs.exe 监听端口号 */
         public int dufs_port { get; set; }
+        /** 服务端下载进度通道端口号 */
+        public int download_port { get; set; }
         /** 本机复制辅助服务端口号 */
         public int helper_port { get; set; }
         /** 局域网首选访问地址 */

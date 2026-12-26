@@ -1241,6 +1241,25 @@
      * @param {string} url 下载地址或 Blob 临时 URL
      */
     function triggerDirectNativeDownload(filename, url) {
+        const isBlob = typeof url === 'string' && url.startsWith('blob:');
+        let isCrossOrigin = false;
+        if (!isBlob && typeof url === 'string') {
+            try {
+                isCrossOrigin = new URL(url, window.location.href).origin !== window.location.origin;
+            } catch (_) { }
+        }
+        /* 跨源下载 (如 5001 进度通道) 使用隐藏 iframe 触发，避免浏览器忽略 download 属性并误弹 beforeunload */
+        if (isCrossOrigin) {
+            const iframe = document.createElement('iframe');
+            iframe.style.display = 'none';
+            iframe.setAttribute('aria-hidden', 'true');
+            iframe.src = url;
+            document.body.appendChild(iframe);
+            setTimeout(() => {
+                if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+            }, 60000);
+            return;
+        }
         const a = document.createElement('a');
         a.style.display = 'none';
         a.href = url;
@@ -1421,6 +1440,174 @@
     };
 
     // 所有原生下载共用交接队列；浏览器实际传输不计入网页并发。
+    // ==========================================================================
+    // 3.8 服务端下载进度同步通道 (用于同步浏览器原生大文件下载进度)
+    // ==========================================================================
+    const DownloadProgressSync = {
+        port: null,
+        baseUrl: null,
+        lastProbeAt: 0,
+        lastFailReason: '',
+        pollTimer: null,
+        polling: false,
+
+        /** 从 dufs 文件 URL 反解磁盘相对逻辑路径（保留 #/%/空格/中文） */
+        extractRelativePath(fileUrl) {
+            try {
+                const parsed = new URL(fileUrl, window.location.origin);
+                const rawPath = parsed.pathname.replace(/^\/+/, '');
+                if (!rawPath) return '';
+                return rawPath.split('/').map(seg => decodeURIComponent(seg)).join('/');
+            } catch (_) {
+                return '';
+            }
+        },
+
+        async ensureReady() {
+            const now = Date.now();
+            if (this.baseUrl && now - this.lastProbeAt < 30000) return this.baseUrl;
+            try {
+                if (!state.serverInfo || !state.serverInfo.download_port) {
+                    const assetsUrl = getAssetsBaseUrlGlobal();
+                    const resp = await fetch(assetsUrl + 'server-info.json?t=' + now, { cache: 'no-store' });
+                    if (resp.ok) state.serverInfo = await resp.json();
+                }
+                const dlPort = state.serverInfo && Number(state.serverInfo.download_port);
+                if (!Number.isSafeInteger(dlPort) || dlPort <= 0 || dlPort > 65535) {
+                    this.baseUrl = null;
+                    this.port = null;
+                    this.lastFailReason = '当前服务版本未启用下载进度通道（请重启新版 EXE）';
+                    return null;
+                }
+                const candidate = `${window.location.protocol}//${window.location.hostname}:${dlPort}`;
+                const controller = new AbortController();
+                const timer = setTimeout(() => controller.abort(), 1500);
+                try {
+                    const probe = await fetch(`${candidate}/__dl/info?t=${now}`, {
+                        cache: 'no-store',
+                        signal: controller.signal
+                    });
+                    clearTimeout(timer);
+                    if (!probe.ok) throw new Error('probe failed');
+                    const data = await probe.json();
+                    if (!data || !data.ok) throw new Error('probe invalid');
+                    this.port = dlPort;
+                    this.baseUrl = candidate;
+                    this.lastProbeAt = now;
+                    this.lastFailReason = '';
+                    return candidate;
+                } catch (_) {
+                    clearTimeout(timer);
+                    this.baseUrl = null;
+                    this.port = null;
+                    this.lastFailReason = `无法连接进度通道端口 ${dlPort}，请在电脑端点击「一键放行防火墙」`;
+                    return null;
+                }
+            } catch (_) {
+                this.baseUrl = null;
+                this.port = null;
+                return null;
+            }
+        },
+
+        async buildTrackedUrl(fileUrl, trackId) {
+            const relPath = this.extractRelativePath(fileUrl);
+            if (!relPath || !trackId) return null;
+            const base = await this.ensureReady();
+            if (!base) return null;
+            return `${base}/__dl/file?path=${encodeURIComponent(relPath)}&id=${encodeURIComponent(trackId)}`;
+        },
+
+        schedulePoll(delayMs = 800) {
+            if (this.pollTimer || this.polling) return;
+            const active = TransferManager.downloadTasks.some(t => t.status === 'browser-downloading' && t.trackId);
+            if (!active) return;
+            this.pollTimer = setTimeout(() => {
+                this.pollTimer = null;
+                this.pollNow();
+            }, delayMs);
+        },
+
+        async pollNow() {
+            if (this.polling) return;
+            const trackedTasks = TransferManager.downloadTasks.filter(t => t.status === 'browser-downloading' && t.trackId);
+            if (trackedTasks.length === 0) return;
+
+            this.polling = true;
+            try {
+                const base = await this.ensureReady();
+                if (!base) {
+                    this.polling = false;
+                    return;
+                }
+                const ids = trackedTasks.map(t => t.trackId).join(',');
+                const resp = await fetch(`${base}/__dl/progress?ids=${encodeURIComponent(ids)}&t=${Date.now()}`, {
+                    cache: 'no-store'
+                });
+                if (resp.ok) {
+                    const data = await resp.json();
+                    if (data && Array.isArray(data.tasks)) {
+                        const taskMap = new Map(trackedTasks.map(t => [t.trackId, t]));
+                        let structuralChanged = false;
+                        for (const snap of data.tasks) {
+                            const task = taskMap.get(snap.id);
+                            if (!task || task.status !== 'browser-downloading') continue;
+                            if (!snap.isTracked) {
+                                /* 超过 15s 仍未被服务端接收（例如弹窗被拦截或取消） */
+                                if (task.handedOffAt && Date.now() - task.handedOffAt > 15000) {
+                                    task.status = 'handedoff';
+                                    task.speed = task.eta = 0;
+                                    structuralChanged = true;
+                                }
+                                continue;
+                            }
+                            if (typeof snap.totalBytes === 'number' && snap.totalBytes >= 0) {
+                                task.totalBytes = snap.totalBytes;
+                            }
+                            if (typeof snap.sentBytes === 'number' && snap.sentBytes >= 0) {
+                                task.receivedBytes = Math.max(task.receivedBytes || 0, snap.sentBytes);
+                            }
+                            task.dlStalled = Boolean(snap.stalled);
+                            task.speed = task.dlStalled ? 0 : (Number(snap.speedBps) || 0);
+                            task.eta = task.dlStalled ? 0 : (Number(snap.etaSeconds) || 0);
+                            task.updatedAt = Date.now();
+
+                            if (snap.status === 'completed') {
+                                task.status = 'completed';
+                                if (task.totalBytes !== null) task.receivedBytes = task.totalBytes;
+                                task.speed = task.eta = 0;
+                                task.savedLocation = task.savedLocation || '浏览器默认下载目录';
+                                task.errorMessage = '';
+                                structuralChanged = true;
+                            } else if (snap.status === 'aborted') {
+                                task.status = 'handedoff';
+                                task.speed = task.eta = 0;
+                                task.errorMessage = '连接已中断或暂停，请在浏览器下载列表查看或恢复';
+                                structuralChanged = true;
+                            } else if (snap.status === 'error') {
+                                task.status = 'error';
+                                task.speed = task.eta = 0;
+                                task.errorMessage = snap.errorMessage || '下载传输中断';
+                                structuralChanged = true;
+                            } else {
+                                TransferManager.updateTaskProgressDOM(task);
+                            }
+                        }
+                        if (structuralChanged) {
+                            TransferManager.onTaskUpdated();
+                        } else {
+                            TransferManager.throttledUpdateCapsule();
+                        }
+                    }
+                }
+            } catch (_) {
+            } finally {
+                this.polling = false;
+                this.schedulePoll(800);
+            }
+        }
+    };
+
     const NativeDownloadQueue = {
         tail: Promise.resolve(),
         lastStarted: -Infinity,
@@ -1472,6 +1659,7 @@
                 totalBytes: this.totalBytes,
                 receivedBytes: this.receivedBytes,
                 status: this.status,
+                trackId: this.trackId || '',
                 savedLocation: this.savedLocation || '',
                 errorMessage: this.errorMessage || '',
                 updatedAt: this.updatedAt || Date.now()
@@ -1482,12 +1670,18 @@
             if (!snap || !snap.filename || !snap.fileUrl) return null;
             const task = new DownloadTask(snap.filename, snap.fileUrl, snap.totalBytes);
             task.id = snap.id || task.id;
+            task.trackId = snap.trackId || '';
             task.savedLocation = snap.savedLocation || '';
             task.updatedAt = snap.updatedAt || Date.now();
             if (snap.status === 'completed' || snap.status === 'handedoff') {
                 task.status = snap.status;
                 task.receivedBytes = snap.status === 'completed' && task.totalBytes !== null
                     ? task.totalBytes : (snap.receivedBytes || 0);
+                task.errorMessage = snap.errorMessage || '';
+            } else if (snap.status === 'browser-downloading' && task.trackId) {
+                task.status = 'browser-downloading';
+                task.receivedBytes = snap.receivedBytes || 0;
+                task.handedOffAt = snap.updatedAt || Date.now();
                 task.errorMessage = '';
             } else {
                 task.status = 'interrupted';
@@ -1634,8 +1828,31 @@
         }
 
         async handoff(url, current) {
+            /* 仅原始大文件直链尝试走服务端进度统计通道；Blob URL 直接交接浏览器 */
+            const isBlob = typeof url === 'string' && url.startsWith('blob:');
+            if (!isBlob) {
+                const candidateTrackId = `dl_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+                const trackedUrl = await DownloadProgressSync.buildTrackedUrl(url, candidateTrackId);
+                if (trackedUrl) {
+                    /* 先切换状态再触发下载，确保 beforeunload 不会把跨端口下载当成中断页面传输 */
+                    this.trackId = candidateTrackId;
+                    this.handedOffAt = Date.now();
+                    this.savedLocation = '浏览器默认下载目录';
+                    this.status = 'browser-downloading';
+                    this.errorMessage = '';
+                    if (!await NativeDownloadQueue.send(this.filename, trackedUrl, () => this.trackId === candidateTrackId && this.status === 'browser-downloading')) {
+                        return;
+                    }
+                    DownloadProgressSync.schedulePoll(300);
+                    showToast(`“${this.filename}”已开始通过浏览器下载，正在实时同步进度`, 'info', 3500);
+                    return;
+                }
+            }
             if (!await NativeDownloadQueue.send(this.filename, url, current)) return;
             this.status = 'handedoff';
+            if (!isBlob && DownloadProgressSync.lastFailReason) {
+                this.errorMessage = DownloadProgressSync.lastFailReason;
+            }
             showToast(`“${this.filename}”已交给浏览器，请在浏览器下载列表查看结果`, 'info', 4000);
         }
 
@@ -1908,6 +2125,11 @@
             for (const task of interruptedUploads) {
                 task.reconcileAfterReload();
             }
+
+            // 恢复刷新前仍在进行的浏览器大文件下载进度同步
+            if (this.downloadTasks.some(t => t.status === 'browser-downloading' && t.trackId)) {
+                DownloadProgressSync.schedulePoll(200);
+            }
         },
 
         pickResumeFile(taskId) {
@@ -2141,8 +2363,13 @@
             // 更新已传大小 / 进度百分比 / 速度 / ETA
             const metaSpans = card.querySelectorAll('.task-meta-row span');
             if (metaSpans.length >= 2) {
-                metaSpans[0].textContent = `${verifying ? '已校验 ' : ''}${formatBytes(currentBytes)} / ${task.totalBytes === null ? '总大小未知' : formatBytes(task.totalBytes) + ' (' + percent + '%)'}`;
-                metaSpans[1].textContent = task.status === 'running' ? formatSpeed(task.speed) + (task.totalBytes === null ? '' : ' · 剩余 ' + formatETA(task.eta)) : '';
+                const isBrowserDl = task.status === 'browser-downloading';
+                metaSpans[0].textContent = `${verifying ? '已校验 ' : (isBrowserDl ? '已发送 ' : '')}${formatBytes(currentBytes)} / ${task.totalBytes === null ? '总大小未知' : formatBytes(task.totalBytes) + ' (' + percent + '%)'}`;
+                if (isBrowserDl && task.dlStalled) {
+                    metaSpans[1].textContent = '等待浏览器确认或接收缓冲...';
+                } else {
+                    metaSpans[1].textContent = (task.status === 'running' || isBrowserDl) ? formatSpeed(task.speed) + (task.totalBytes === null ? '' : ' · 剩余 ' + formatETA(task.eta)) : '';
+                }
             }
 
             // 节流触发速度徽标、右下角胶囊与进度持久化快照
@@ -2208,7 +2435,7 @@
             }
 
             for (const t of this.downloadTasks) {
-                if (t.status === 'running') {
+                if (t.status === 'running' || t.status === 'browser-downloading') {
                     totalDownSpeed += t.speed;
                     activeCount++;
                 } else if (t.status === 'pending' || t.runPromise) {
@@ -2320,8 +2547,8 @@
                             <div class="task-progress-bar ${t.status}" style="width: ${percent}%"></div>
                         </div>
                         <div class="task-meta-row">
-                            <span>${t.status === 'handedoff' ? '保存结果以浏览器下载列表为准' : formatBytes(t.receivedBytes) + ' / ' + (t.totalBytes === null ? '总大小未知' : formatBytes(t.totalBytes) + ' (' + percent + '%)')}</span>
-                            <span>${t.status === 'running' ? formatSpeed(t.speed) + (t.totalBytes === null ? '' : ' · 剩余 ' + formatETA(t.eta)) : ''}</span>
+                            <span>${t.status === 'handedoff' ? '保存结果以浏览器下载列表为准' : (t.status === 'browser-downloading' ? '已发送 ' : '') + formatBytes(t.receivedBytes) + ' / ' + (t.totalBytes === null ? '总大小未知' : formatBytes(t.totalBytes) + ' (' + percent + '%)')}</span>
+                            <span>${(t.status === 'browser-downloading' && t.dlStalled) ? '等待浏览器确认或接收缓冲...' : ((t.status === 'running' || t.status === 'browser-downloading') ? formatSpeed(t.speed) + (t.totalBytes === null ? '' : ' · 剩余 ' + formatETA(t.eta)) : '')}</span>
                         </div>
                         <div class="task-actions">
                             ${t.status === 'completed' ? `
@@ -2335,8 +2562,9 @@
                                 <button class="task-action-btn primary" onclick="window.TransferManager.chooseDownloadLocation('${t.id}')">选择保存位置</button>
                                 <button class="task-action-btn" onclick="window.TransferManager.useBrowserDownload('${t.id}')">使用浏览器下载</button>
                             ` : ''}
+                            ${t.status === 'browser-downloading' ? '<span style="font-size:12px;color:var(--text-muted);">实时同步服务端已发送进度，暂停/取消请在浏览器下载列表操作</span>' : ''}
                             ${t.status === 'handedoff' ? '<span>请在浏览器下载列表管理进度和查看结果</span>' : ''}
-                            ${!['finishing', 'cancelling', 'resetting'].includes(t.status) ? `<button class="task-action-btn danger" onclick="window.TransferManager.cancelTask('down', '${t.id}')">${['completed', 'handedoff', 'interrupted'].includes(t.status) ? '移除记录' : '✕ 取消'}</button>` : ''}
+                            ${!['finishing', 'cancelling', 'resetting'].includes(t.status) ? `<button class="task-action-btn danger" onclick="window.TransferManager.cancelTask('down', '${t.id}')">${['completed', 'handedoff', 'interrupted', 'browser-downloading'].includes(t.status) ? '移除记录' : '✕ 取消'}</button>` : ''}
                         </div>
                     </div>`;
                 }).join('') + this.taskPager('download', this.downloadTasks.length);
@@ -2399,6 +2627,7 @@
         getStatusText(status) {
             const map = {
                 verifying: '校验查重中',
+                'browser-downloading': '浏览器下载中',
                 handedoff: '已交给浏览器',
                 'awaiting-save': '等待选择保存位置',
                 choosing: '正在选择位置',

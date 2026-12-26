@@ -47,6 +47,7 @@ try {
         (Join-Path $SrcDir "NetworkScanner.cs") `
         (Join-Path $SrcDir "QrCodeGenerator.cs") `
         (Join-Path $SrcDir "LanNativeServer.cs") `
+        (Join-Path $SrcDir "DownloadProgressServer.cs") `
         (Join-Path $SrcDir "ProcessSupervisor.cs") `
         (Join-Path $SrcDir "InstanceCoordinator.cs") `
         (Join-Path $SrcDir "FirewallHelper.cs")

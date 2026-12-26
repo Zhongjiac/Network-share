@@ -11,9 +11,10 @@ shared_files/*
 *.zip
 LAN-Fast-Share-Portable.zip
 
-# 3. 本地动态运行时网络快照与扫码引导页
+# 3. 本地动态运行时网络快照与自检输出
 web/server-info.json
 qrcode_guide.html
+self_check_result.txt
 
 # 4. Python 编译缓存与虚拟环境
 __pycache__/

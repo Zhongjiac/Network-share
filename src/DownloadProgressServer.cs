@@ -27,18 +27,79 @@ namespace LanFastShare {
         public long finishedTicks;
         public int activeRequests;
         public readonly object gate = new object();
+
+        /**
+         * @brief 无锁原子更新已发送字节数与最近活跃时间戳
+         * @param[in] newSentBytes 当前累计发送字节数，单位：Bytes
+         * @param[in] nowTicks     当前 UTC 时间戳，单位：100 ns Ticks
+         */
+        public void UpdateProgressAtomic(long newSentBytes, long nowTicks) {
+            long prev = Interlocked.Read(ref sentBytes);
+            while (newSentBytes > prev) {
+                long actual = Interlocked.CompareExchange(ref sentBytes, newSentBytes, prev);
+                if (actual == prev) break;
+                prev = actual;
+            }
+            Interlocked.Exchange(ref lastActiveTicks, nowTicks);
+            Interlocked.Exchange(ref lastWriteTicks, nowTicks);
+        }
+    }
+
+    /**
+     * @brief 单个大文件多路并发分片接收 + 单流严格顺序落盘上传会话
+     */
+    internal sealed class ParallelUploadSession {
+        public string id;
+        public string targetPath;
+        public string tempPath;
+        public long totalBytes;
+        public long lastActiveTicks;
+        public long nextWriteOffset;
+        public long pendingBytes;
+        public int activeWriters;
+        public bool flushing;
+        public volatile bool aborted;
+        public volatile bool committed;
+        public FileStream writer;
+        public readonly SortedDictionary<long, byte[]> pendingChunks = new SortedDictionary<long, byte[]>();
+        public readonly object gate = new object();
+
+        /**
+         * @brief 安全关闭底层顺序写文件流并清空内存乱序缓存
+         */
+        public void CloseWriterLocked() {
+            pendingChunks.Clear();
+            pendingBytes = 0;
+            if (writer != null) {
+                try { writer.Dispose(); } catch (Exception) {}
+                writer = null;
+            }
+        }
     }
 
     /**
      * @brief 绑定全网卡的轻量流式大文件下载与进度统计服务
      * @details 专为浏览器原生下载器设计：
      *          1. 复用防火墙已放行的 TCP 5000-5050 端口段（无需额外配置防火墙）；
-     *          2. 直接从共享目录按 256 KiB 分块流式输出，支持 Range 206 断点续传与 ETag/If-Range；
+     *          2. 直接从共享目录按 1 MiB 分块流式输出，按需配置 4 MiB TCP 发送缓冲以突破高延迟 Wi-Fi BDP 瓶颈；
      *          3. 实时原子累加已发送字节数并计算平滑速率，供前端传输中心按需轮询同步；
      *          4. 严格防范目录穿越攻击并仅回显同局域网/回环 dufs 端口 CORS 头。
      */
     public sealed class DownloadProgressServer {
-        private const int BufferSizeBytes = 256 * 1024;
+        /** 大文件顺序读取与发送单块大小，单位：Bytes（1 MiB） */
+        private const int BufferSizeBytes = 1024 * 1024;
+        /** 大文件下载连接内核 TCP 发送缓冲区大小，单位：Bytes（4 MiB） */
+        private const int LargeDownloadSendBufferBytes = 4 * 1024 * 1024;
+        /** 大文件并行分片上传连接内核 TCP 接收缓冲区大小，单位：Bytes（4 MiB） */
+        private const int LargeUploadReceiveBufferBytes = 4 * 1024 * 1024;
+        /** 单个并发上传分片最大允许字节数，单位：Bytes（64 MiB） */
+        private const long MaxUploadChunkBytes = 64L * 1024 * 1024;
+        /** 单个会话乱序待落盘内存缓冲背压上限，单位：Bytes（96 MiB） */
+        private const long MaxPendingReorderBytes = 96L * 1024 * 1024;
+        /** 孤儿并发上传会话超时自动清理时间，单位：100 ns Ticks（30 分钟） */
+        private const long UploadSessionIdleTimeoutTicks = 30L * 60L * 10000000L;
+        /** 触发放大 TCP 发送缓冲区的文件正文阈值，单位：Bytes（256 KiB） */
+        private const int LargeDownloadThresholdBytes = 256 * 1024;
         private const int MaxHistoryEntries = 200;
 
         private readonly string sharedRoot;
@@ -48,6 +109,8 @@ namespace LanFastShare {
         private readonly TcpListener listener;
         private readonly ConcurrentDictionary<string, DownloadTrackEntry> entries =
             new ConcurrentDictionary<string, DownloadTrackEntry>(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, ParallelUploadSession> uploadSessions =
+            new ConcurrentDictionary<string, ParallelUploadSession>(StringComparer.Ordinal);
         private readonly ConcurrentQueue<string> finishedOrder = new ConcurrentQueue<string>();
         private volatile bool stopped;
         private Thread acceptThread;
@@ -91,6 +154,7 @@ namespace LanFastShare {
         public void Stop() {
             stopped = true;
             try { listener.Stop(); } catch (Exception) {}
+            CleanupAllUploadSessions();
         }
 
         private void AcceptLoop() {
@@ -98,7 +162,6 @@ namespace LanFastShare {
                 try {
                     TcpClient client = listener.AcceptTcpClient();
                     client.NoDelay = true;
-                    client.SendBufferSize = BufferSizeBytes;
                     ThreadPool.QueueUserWorkItem(delegate { HandleClient(client); });
                 } catch (SocketException) {
                     if (stopped) return;
@@ -117,8 +180,9 @@ namespace LanFastShare {
                 NetworkStream stream = client.GetStream();
                 string allowOrigin = null;
                 int handledCount = 0;
+                bool receiveBufferExpanded = false;
                 try {
-                    while (!stopped && handledCount < 100) {
+                    while (!stopped && handledCount < 2000) {
                         string requestLine;
                         try {
                             requestLine = ReadLineAscii(stream);
@@ -162,7 +226,7 @@ namespace LanFastShare {
                         var query = ParseQueryString(qIdx >= 0 ? rawTarget.Substring(qIdx + 1) : "");
 
                         if (method == "GET" && path == "/__dl/info") {
-                            WriteJson(stream, 200, "OK", "{\"ok\":true,\"port\":" + listenPort + "}", allowOrigin, clientWantsKeepAlive);
+                            WriteJson(stream, 200, "OK", "{\"ok\":true,\"port\":" + listenPort + ",\"parallel_upload\":true}", allowOrigin, clientWantsKeepAlive);
                             if (!clientWantsKeepAlive) return;
                             continue;
                         }
@@ -174,9 +238,37 @@ namespace LanFastShare {
                         }
 
                         if ((method == "GET" || method == "HEAD") && path == "/__dl/file") {
-                            HandleFileDownload(stream, method == "HEAD", query, headers, allowOrigin);
+                            HandleFileDownload(client, stream, method == "HEAD", query, headers, allowOrigin);
                             /* 大文件流式传输完成后立即关闭该连接 */
                             return;
+                        }
+
+                        if (path.StartsWith("/__ul/", StringComparison.Ordinal)) {
+                            /* 浏览器跨域写请求必须命中局域网/回环 Origin 白名单，防止跨站 CSRF */
+                            if (!string.IsNullOrEmpty(reqOrigin) && allowOrigin == null) {
+                                WriteJson(stream, 403, "Forbidden", "{\"ok\":false,\"message\":\"Origin not allowed\"}", null, false);
+                                return;
+                            }
+                            if (method == "POST" && path == "/__ul/init") {
+                                if (!HandleParallelUploadInit(stream, query, headers, allowOrigin, clientWantsKeepAlive)) return;
+                                if (!clientWantsKeepAlive) return;
+                                continue;
+                            }
+                            if ((method == "POST" || method == "PUT") && path == "/__ul/chunk") {
+                                if (!HandleParallelUploadChunk(client, stream, query, headers, allowOrigin, clientWantsKeepAlive, ref receiveBufferExpanded)) return;
+                                if (!clientWantsKeepAlive) return;
+                                continue;
+                            }
+                            if (method == "POST" && path == "/__ul/commit") {
+                                if (!HandleParallelUploadCommit(stream, query, headers, allowOrigin, clientWantsKeepAlive)) return;
+                                if (!clientWantsKeepAlive) return;
+                                continue;
+                            }
+                            if (method == "POST" && path == "/__ul/abort") {
+                                if (!HandleParallelUploadAbort(stream, query, headers, allowOrigin, clientWantsKeepAlive)) return;
+                                if (!clientWantsKeepAlive) return;
+                                continue;
+                            }
                         }
 
                         WriteJson(stream, 404, "Not Found", "{\"ok\":false,\"message\":\"Not found\"}", allowOrigin, false);
@@ -218,14 +310,16 @@ namespace LanFastShare {
                 int active;
                 bool stalled = false;
                 lock (entry.gate) {
-                    sent = entry.sentBytes;
+                    sent = Interlocked.Read(ref entry.sentBytes);
                     total = entry.totalBytes;
                     status = entry.status;
                     err = entry.errorMessage;
                     active = entry.activeRequests;
 
                     /* 若连接活跃但超过 2 s 未写出任何新字节（例如 Chrome 弹安全确认或接收缓冲暂停），标记为 stalled 并清零速率 */
-                    long idleWriteTicks = nowTicks - entry.lastWriteTicks;
+                    long lastWrite = Interlocked.Read(ref entry.lastWriteTicks);
+                    long lastActive = Interlocked.Read(ref entry.lastActiveTicks);
+                    long idleWriteTicks = nowTicks - lastWrite;
                     if (active > 0 && status == "downloading" && sent < total && idleWriteTicks > 20000000L) {
                         stalled = true;
                         entry.speedBps = 0;
@@ -250,7 +344,7 @@ namespace LanFastShare {
 
                     /* 若超过 5 秒无活跃连接且仍处于下载中则标记为已中断 */
                     if (active == 0 && status == "downloading" &&
-                        (nowTicks - entry.lastActiveTicks) > 50000000L) {
+                        (nowTicks - lastActive) > 50000000L) {
                         entry.status = "aborted";
                         status = "aborted";
                         MarkFinished(entry);
@@ -276,6 +370,7 @@ namespace LanFastShare {
         }
 
         private void HandleFileDownload(
+            TcpClient client,
             NetworkStream stream,
             bool isHead,
             Dictionary<string, string> query,
@@ -331,6 +426,12 @@ namespace LanFastShare {
             }
 
             long contentLength = totalLength == 0 ? 0 : (rangeEnd - rangeStart + 1);
+            if (!isHead && contentLength >= LargeDownloadThresholdBytes) {
+                /* 仅对大文件流式发送连接放大内核发送缓冲，满足高带宽 Wi-Fi/2.5GbE 的 BDP 窗口需求 */
+                try {
+                    client.SendBufferSize = LargeDownloadSendBufferBytes;
+                } catch (SocketException) {}
+            }
             string contentDisposition = BuildContentDisposition(fileName);
 
             var sb = new StringBuilder();
@@ -357,7 +458,7 @@ namespace LanFastShare {
                 if (!isHead && IsValidTrackId(trackId)) {
                     DownloadTrackEntry emptyEntry = GetOrCreateTrackEntry(trackId, relPath, totalLength, totalLength);
                     lock (emptyEntry.gate) {
-                        emptyEntry.sentBytes = totalLength;
+                        Interlocked.Exchange(ref emptyEntry.sentBytes, totalLength);
                         emptyEntry.status = "completed";
                         MarkFinished(emptyEntry);
                     }
@@ -373,10 +474,8 @@ namespace LanFastShare {
                     track.status = "downloading";
                     track.errorMessage = "";
                     long initTicks = DateTime.UtcNow.Ticks;
-                    track.lastActiveTicks = initTicks;
-                    track.lastWriteTicks = initTicks;
-                    if (rangeStart > track.sentBytes) {
-                        track.sentBytes = rangeStart;
+                    track.UpdateProgressAtomic(rangeStart, initTicks);
+                    if (rangeStart > track.lastSampleBytes) {
                         track.lastSampleBytes = rangeStart;
                     }
                 }
@@ -398,12 +497,8 @@ namespace LanFastShare {
                         currentSent += read;
 
                         if (track != null) {
-                            long now = DateTime.UtcNow.Ticks;
-                            lock (track.gate) {
-                                if (currentSent > track.sentBytes) track.sentBytes = currentSent;
-                                track.lastActiveTicks = now;
-                                track.lastWriteTicks = now;
-                            }
+                            /* 热循环内采用无锁原子更新，避免与前端轮询线程争夺 lock */
+                            track.UpdateProgressAtomic(currentSent, DateTime.UtcNow.Ticks);
                         }
                     }
                 }
@@ -423,9 +518,10 @@ namespace LanFastShare {
                 if (track != null) {
                     lock (track.gate) {
                         track.activeRequests = Math.Max(0, track.activeRequests - 1);
-                        track.lastActiveTicks = DateTime.UtcNow.Ticks;
-                        if (completedAll || track.sentBytes >= totalLength) {
-                            track.sentBytes = totalLength;
+                        Interlocked.Exchange(ref track.lastActiveTicks, DateTime.UtcNow.Ticks);
+                        long latestSent = Interlocked.Read(ref track.sentBytes);
+                        if (completedAll || latestSent >= totalLength) {
+                            Interlocked.Exchange(ref track.sentBytes, totalLength);
                             track.status = "completed";
                             track.speedBps = 0;
                             MarkFinished(track);
@@ -434,6 +530,435 @@ namespace LanFastShare {
                             track.speedBps = 0;
                         }
                     }
+                }
+            }
+        }
+
+        /* ---------- 多路并发分片直写上传（零合并拷贝） ---------- */
+
+        private bool HandleParallelUploadInit(
+            NetworkStream stream,
+            Dictionary<string, string> query,
+            Dictionary<string, string> headers,
+            string allowOrigin,
+            bool keepAlive
+        ) {
+            if (!DrainSmallBody(stream, headers)) {
+                WriteJson(stream, 400, "Bad Request", "{\"ok\":false,\"message\":\"Invalid body\"}", allowOrigin, false);
+                return false;
+            }
+            CleanupExpiredUploadSessions();
+
+            string relPath = query.ContainsKey("path") ? query["path"] : "";
+            string sizeStr = query.ContainsKey("size") ? query["size"] : "";
+            long totalBytes;
+            if (!long.TryParse(sizeStr, out totalBytes) || totalBytes < 0) {
+                WriteJson(stream, 400, "Bad Request", "{\"ok\":false,\"message\":\"非法文件大小\"}", allowOrigin, keepAlive);
+                return true;
+            }
+
+            string fullPath;
+            if (!TryResolveSafePath(relPath, out fullPath)) {
+                WriteJson(stream, 403, "Forbidden", "{\"ok\":false,\"message\":\"非法目标路径\"}", allowOrigin, keepAlive);
+                return true;
+            }
+
+            string parentDir = Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrEmpty(parentDir)) {
+                Directory.CreateDirectory(parentDir);
+            }
+
+            string uploadId = "ul_" + Guid.NewGuid().ToString("N");
+            string tempPath = fullPath + ".lan-up-" + uploadId;
+            FileStream seqWriter = null;
+            try {
+                /* 严禁 SetLength + 随机 Seek：打开单流顺序 FileStream，后续严格从 0 连续顺序写盘，彻底消除 NTFS VDL 填零与 HDD 寻道 */
+                seqWriter = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read, BufferSizeBytes);
+            } catch (Exception ex) {
+                if (seqWriter != null) { try { seqWriter.Dispose(); } catch (Exception) {} }
+                TryDeleteFileQuietly(tempPath);
+                var serializer = new JavaScriptSerializer();
+                WriteJson(stream, 500, "Internal Server Error",
+                    serializer.Serialize(new { ok = false, message = "创建临时文件失败: " + ex.Message }), allowOrigin, false);
+                return false;
+            }
+
+            var session = new ParallelUploadSession {
+                id = uploadId,
+                targetPath = fullPath,
+                tempPath = tempPath,
+                totalBytes = totalBytes,
+                writer = seqWriter,
+                lastActiveTicks = DateTime.UtcNow.Ticks
+            };
+            uploadSessions[uploadId] = session;
+
+            WriteJson(stream, 200, "OK", "{\"ok\":true,\"uploadId\":\"" + uploadId + "\"}", allowOrigin, keepAlive);
+            return true;
+        }
+
+        private bool HandleParallelUploadChunk(
+            TcpClient client,
+            NetworkStream stream,
+            Dictionary<string, string> query,
+            Dictionary<string, string> headers,
+            string allowOrigin,
+            bool keepAlive,
+            ref bool receiveBufferExpanded
+        ) {
+            string uploadId = query.ContainsKey("id") ? query["id"] : "";
+            string offsetStr = query.ContainsKey("offset") ? query["offset"] : "";
+            long offset;
+            long contentLength;
+
+            if (!IsValidTrackId(uploadId) ||
+                !long.TryParse(offsetStr, out offset) || offset < 0 ||
+                !headers.ContainsKey("Content-Length") ||
+                !long.TryParse(headers["Content-Length"], out contentLength) ||
+                contentLength < 0 || contentLength > MaxUploadChunkBytes) {
+                WriteJson(stream, 400, "Bad Request", "{\"ok\":false,\"message\":\"非法分片参数\"}", allowOrigin, false);
+                return false;
+            }
+
+            ParallelUploadSession session;
+            if (!uploadSessions.TryGetValue(uploadId, out session)) {
+                WriteJson(stream, 404, "Not Found", "{\"ok\":false,\"message\":\"上传会话不存在或已过期\"}", allowOrigin, false);
+                return false;
+            }
+
+            if (offset + contentLength > session.totalBytes) {
+                WriteJson(stream, 400, "Bad Request", "{\"ok\":false,\"message\":\"分片偏移越界\"}", allowOrigin, false);
+                return false;
+            }
+
+            if (!receiveBufferExpanded) {
+                try {
+                    client.ReceiveBufferSize = LargeUploadReceiveBufferBytes;
+                    receiveBufferExpanded = true;
+                } catch (SocketException) {}
+            }
+
+            lock (session.gate) {
+                if (session.aborted || session.committed) {
+                    WriteJson(stream, 409, "Conflict", "{\"ok\":false,\"message\":\"上传会话已结束\"}", allowOrigin, false);
+                    return false;
+                }
+                session.activeWriters++;
+                Interlocked.Exchange(ref session.lastActiveTicks, DateTime.UtcNow.Ticks);
+            }
+
+            int prevTimeout = client.ReceiveTimeout;
+            bool bodyCompleted = false;
+            try {
+                client.ReceiveTimeout = 60000;
+                byte[] chunkData = new byte[(int)contentLength];
+                int received = 0;
+                while (received < chunkData.Length) {
+                    if (stopped || session.aborted) {
+                        return false;
+                    }
+                    int want = Math.Min(chunkData.Length - received, BufferSizeBytes);
+                    int read = stream.Read(chunkData, received, want);
+                    if (read <= 0) {
+                        return false;
+                    }
+                    received += read;
+                }
+                bodyCompleted = true;
+
+                /* 乱序内存背压：仅对超前分片限流，nextWriteOffset 命中块绝不阻塞，彻底杜绝死锁 */
+                bool becomeFlusher = false;
+                lock (session.gate) {
+                    while (!stopped && !session.aborted && !session.committed &&
+                           offset > session.nextWriteOffset &&
+                           session.pendingBytes >= MaxPendingReorderBytes) {
+                        Monitor.Wait(session.gate, 200);
+                    }
+                    if (stopped || session.aborted || session.committed) {
+                        WriteJson(stream, 409, "Conflict", "{\"ok\":false,\"message\":\"上传会话已取消\"}", allowOrigin, false);
+                        return false;
+                    }
+                    if (contentLength > 0 && offset >= session.nextWriteOffset) {
+                        byte[] existing;
+                        if (session.pendingChunks.TryGetValue(offset, out existing)) {
+                            session.pendingBytes -= existing.Length;
+                        }
+                        session.pendingChunks[offset] = chunkData;
+                        session.pendingBytes += chunkData.Length;
+                    }
+                    Interlocked.Exchange(ref session.lastActiveTicks, DateTime.UtcNow.Ticks);
+                    if (!session.flushing && session.pendingChunks.ContainsKey(session.nextWriteOffset)) {
+                        session.flushing = true;
+                        becomeFlusher = true;
+                    }
+                }
+
+                /* 单流严格顺序刷盘（锁外执行 I/O，不阻塞其余 3 路网络并发接收） */
+                if (becomeFlusher) {
+                    FlushOrderedChunks(session);
+                }
+
+                WriteJson(stream, 200, "OK", "{\"ok\":true,\"written\":" + contentLength + "}", allowOrigin, keepAlive);
+                return true;
+            } finally {
+                try { client.ReceiveTimeout = prevTimeout; } catch (Exception) {}
+                bool shouldDeleteTemp = false;
+                lock (session.gate) {
+                    session.activeWriters = Math.Max(0, session.activeWriters - 1);
+                    Interlocked.Exchange(ref session.lastActiveTicks, DateTime.UtcNow.Ticks);
+                    if (session.aborted && session.activeWriters == 0 && !session.flushing) {
+                        session.CloseWriterLocked();
+                        shouldDeleteTemp = true;
+                    }
+                    Monitor.PulseAll(session.gate);
+                }
+                if (shouldDeleteTemp) {
+                    TryDeleteFileQuietly(session.tempPath);
+                }
+                if (!bodyCompleted) {
+                    /* 未读完请求体时必须关闭连接，避免 keep-alive 流错位 */
+                }
+            }
+        }
+
+        private void FlushOrderedChunks(ParallelUploadSession session) {
+            try {
+                while (true) {
+                    byte[] nextData = null;
+                    FileStream targetWriter = null;
+                    lock (session.gate) {
+                        if (stopped || session.aborted || session.committed || session.writer == null) {
+                            break;
+                        }
+                        if (!session.pendingChunks.TryGetValue(session.nextWriteOffset, out nextData)) {
+                            break;
+                        }
+                        session.pendingChunks.Remove(session.nextWriteOffset);
+                        session.pendingBytes -= nextData.Length;
+                        targetWriter = session.writer;
+                    }
+
+                    /* 严格顺序写入，无 Seek、无 VDL 零填充，对 HDD 最友好 */
+                    targetWriter.Write(nextData, 0, nextData.Length);
+
+                    lock (session.gate) {
+                        session.nextWriteOffset += nextData.Length;
+                        Interlocked.Exchange(ref session.lastActiveTicks, DateTime.UtcNow.Ticks);
+                        Monitor.PulseAll(session.gate);
+                    }
+                }
+            } catch (Exception) {
+                lock (session.gate) {
+                    session.aborted = true;
+                    Monitor.PulseAll(session.gate);
+                }
+            } finally {
+                bool shouldDeleteTemp = false;
+                lock (session.gate) {
+                    session.flushing = false;
+                    if (session.aborted && session.activeWriters == 0) {
+                        session.CloseWriterLocked();
+                        shouldDeleteTemp = true;
+                    }
+                    Monitor.PulseAll(session.gate);
+                }
+                if (shouldDeleteTemp) {
+                    TryDeleteFileQuietly(session.tempPath);
+                }
+            }
+        }
+
+        private bool HandleParallelUploadCommit(
+            NetworkStream stream,
+            Dictionary<string, string> query,
+            Dictionary<string, string> headers,
+            string allowOrigin,
+            bool keepAlive
+        ) {
+            if (!DrainSmallBody(stream, headers)) {
+                WriteJson(stream, 400, "Bad Request", "{\"ok\":false,\"message\":\"Invalid body\"}", allowOrigin, false);
+                return false;
+            }
+
+            string uploadId = query.ContainsKey("id") ? query["id"] : "";
+            ParallelUploadSession session;
+            if (!IsValidTrackId(uploadId) || !uploadSessions.TryGetValue(uploadId, out session)) {
+                WriteJson(stream, 404, "Not Found", "{\"ok\":false,\"message\":\"上传会话不存在\"}", allowOrigin, keepAlive);
+                return true;
+            }
+
+            /* 若仍有极短的尾部顺序刷盘在进行，短暂等待其完成 */
+            long waitDeadline = DateTime.UtcNow.Ticks + 15L * 10000000L;
+            bool needFinalFlush = false;
+            lock (session.gate) {
+                while (!session.aborted && !session.committed &&
+                       (session.activeWriters > 0 || session.flushing) &&
+                       DateTime.UtcNow.Ticks < waitDeadline) {
+                    Monitor.Wait(session.gate, 100);
+                }
+                if (!session.aborted && !session.committed &&
+                    session.activeWriters == 0 && !session.flushing &&
+                    session.pendingChunks.ContainsKey(session.nextWriteOffset)) {
+                    session.flushing = true;
+                    needFinalFlush = true;
+                }
+            }
+            if (needFinalFlush) {
+                FlushOrderedChunks(session);
+            }
+
+            lock (session.gate) {
+                if (session.aborted) {
+                    WriteJson(stream, 409, "Conflict", "{\"ok\":false,\"message\":\"上传已取消\"}", allowOrigin, keepAlive);
+                    return true;
+                }
+                if (session.committed) {
+                    WriteJson(stream, 200, "OK", "{\"ok\":true}", allowOrigin, keepAlive);
+                    return true;
+                }
+                if (session.activeWriters > 0 || session.flushing) {
+                    WriteJson(stream, 409, "Conflict", "{\"ok\":false,\"message\":\"仍有分片正在写入\"}", allowOrigin, keepAlive);
+                    return true;
+                }
+                if (session.nextWriteOffset != session.totalBytes || session.pendingChunks.Count > 0) {
+                    session.aborted = true;
+                    session.CloseWriterLocked();
+                    Monitor.PulseAll(session.gate);
+                    uploadSessions.TryRemove(uploadId, out session);
+                    TryDeleteFileQuietly(session.tempPath);
+                    WriteJson(stream, 400, "Bad Request", "{\"ok\":false,\"message\":\"文件分片不完整\"}", allowOrigin, keepAlive);
+                    return true;
+                }
+                session.committed = true;
+                session.CloseWriterLocked();
+                Monitor.PulseAll(session.gate);
+            }
+
+            ParallelUploadSession removed;
+            uploadSessions.TryRemove(uploadId, out removed);
+
+            try {
+                if (!File.Exists(session.tempPath)) {
+                    WriteJson(stream, 500, "Internal Server Error", "{\"ok\":false,\"message\":\"临时文件丢失\"}", allowOrigin, keepAlive);
+                    return true;
+                }
+                var tempInfo = new FileInfo(session.tempPath);
+                if (tempInfo.Length != session.totalBytes) {
+                    TryDeleteFileQuietly(session.tempPath);
+                    WriteJson(stream, 400, "Bad Request", "{\"ok\":false,\"message\":\"文件大小校验不一致\"}", allowOrigin, keepAlive);
+                    return true;
+                }
+
+                string finalPath = session.targetPath;
+                if (File.Exists(finalPath) || Directory.Exists(finalPath)) {
+                    finalPath = FindNonConflictingPath(finalPath);
+                }
+                File.Move(session.tempPath, finalPath);
+                var serializer = new JavaScriptSerializer();
+                WriteJson(stream, 200, "OK", serializer.Serialize(new { ok = true, filename = Path.GetFileName(finalPath) }), allowOrigin, keepAlive);
+                return true;
+            } catch (Exception ex) {
+                TryDeleteFileQuietly(session.tempPath);
+                var serializer = new JavaScriptSerializer();
+                WriteJson(stream, 500, "Internal Server Error",
+                    serializer.Serialize(new { ok = false, message = "提交落盘失败: " + ex.Message }), allowOrigin, keepAlive);
+                return true;
+            }
+        }
+
+        private bool HandleParallelUploadAbort(
+            NetworkStream stream,
+            Dictionary<string, string> query,
+            Dictionary<string, string> headers,
+            string allowOrigin,
+            bool keepAlive
+        ) {
+            if (!DrainSmallBody(stream, headers)) {
+                WriteJson(stream, 400, "Bad Request", "{\"ok\":false,\"message\":\"Invalid body\"}", allowOrigin, false);
+                return false;
+            }
+
+            string uploadId = query.ContainsKey("id") ? query["id"] : "";
+            ParallelUploadSession session;
+            if (IsValidTrackId(uploadId) && uploadSessions.TryRemove(uploadId, out session)) {
+                bool canDeleteNow = false;
+                lock (session.gate) {
+                    session.aborted = true;
+                    canDeleteNow = (session.activeWriters == 0 && !session.flushing && !session.committed);
+                    if (canDeleteNow) session.CloseWriterLocked();
+                    Monitor.PulseAll(session.gate);
+                }
+                if (canDeleteNow) {
+                    TryDeleteFileQuietly(session.tempPath);
+                }
+            }
+            WriteJson(stream, 200, "OK", "{\"ok\":true}", allowOrigin, keepAlive);
+            return true;
+        }
+
+        private static bool DrainSmallBody(Stream stream, Dictionary<string, string> headers) {
+            if (!headers.ContainsKey("Content-Length")) return true;
+            long len;
+            if (!long.TryParse(headers["Content-Length"], out len) || len < 0 || len > 16384) return false;
+            if (len == 0) return true;
+            byte[] discard = new byte[(int)len];
+            int offset = 0;
+            while (offset < discard.Length) {
+                int r = stream.Read(discard, offset, discard.Length - offset);
+                if (r <= 0) return false;
+                offset += r;
+            }
+            return true;
+        }
+
+        private static string FindNonConflictingPath(string destination) {
+            string dir = Path.GetDirectoryName(destination);
+            string nameOnly = Path.GetFileNameWithoutExtension(destination);
+            string ext = Path.GetExtension(destination);
+            int idx = 1;
+            string candidate;
+            do {
+                candidate = Path.Combine(dir, string.Format("{0} ({1}){2}", nameOnly, idx++, ext));
+            } while (File.Exists(candidate) || Directory.Exists(candidate));
+            return candidate;
+        }
+
+        private static void TryDeleteFileQuietly(string path) {
+            try {
+                if (!string.IsNullOrEmpty(path) && File.Exists(path)) File.Delete(path);
+            } catch (Exception) {}
+        }
+
+        private void CleanupExpiredUploadSessions() {
+            long now = DateTime.UtcNow.Ticks;
+            foreach (KeyValuePair<string, ParallelUploadSession> kv in uploadSessions) {
+                ParallelUploadSession s = kv.Value;
+                long last = Interlocked.Read(ref s.lastActiveTicks);
+                if ((now - last) <= UploadSessionIdleTimeoutTicks) continue;
+                ParallelUploadSession removed;
+                if (uploadSessions.TryRemove(kv.Key, out removed)) {
+                    bool deleteNow = false;
+                    lock (removed.gate) {
+                        removed.aborted = true;
+                        deleteNow = (removed.activeWriters == 0 && !removed.flushing && !removed.committed);
+                        if (deleteNow) removed.CloseWriterLocked();
+                        Monitor.PulseAll(removed.gate);
+                    }
+                    if (deleteNow) TryDeleteFileQuietly(removed.tempPath);
+                }
+            }
+        }
+
+        private void CleanupAllUploadSessions() {
+            foreach (KeyValuePair<string, ParallelUploadSession> kv in uploadSessions) {
+                ParallelUploadSession removed;
+                if (uploadSessions.TryRemove(kv.Key, out removed)) {
+                    lock (removed.gate) {
+                        removed.aborted = true;
+                        removed.CloseWriterLocked();
+                        Monitor.PulseAll(removed.gate);
+                    }
+                    if (!removed.committed) TryDeleteFileQuietly(removed.tempPath);
                 }
             }
         }
@@ -475,9 +1000,10 @@ namespace LanFastShare {
                 string seg = segments[i];
                 if (seg == "." || seg == "..") return false;
             }
-            /* 禁止暴露内部隐藏状态或临时复制分片 */
+            /* 禁止暴露内部隐藏状态、本地复制或并发上传临时分片 */
             string leaf = segments[segments.Length - 1];
-            if (leaf.IndexOf(".lan-part-", StringComparison.OrdinalIgnoreCase) >= 0) return false;
+            if (leaf.IndexOf(".lan-part-", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                leaf.IndexOf(".lan-up-", StringComparison.OrdinalIgnoreCase) >= 0) return false;
 
             string combined = Path.Combine(sharedRoot, string.Join(Path.DirectorySeparatorChar.ToString(), segments));
             string full = Path.GetFullPath(combined);
@@ -611,9 +1137,10 @@ namespace LanFastShare {
             if (string.IsNullOrEmpty(allowOrigin)) return;
             sb.Append("Access-Control-Allow-Origin: ").Append(allowOrigin).Append("\r\n");
             sb.Append("Vary: Origin\r\n");
-            sb.Append("Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n");
+            sb.Append("Access-Control-Allow-Methods: GET, HEAD, POST, PUT, OPTIONS\r\n");
             sb.Append("Access-Control-Allow-Headers: Range, If-Range, Content-Type\r\n");
             sb.Append("Access-Control-Expose-Headers: Content-Length, Content-Range, ETag, Last-Modified\r\n");
+            sb.Append("Access-Control-Max-Age: 600\r\n");
         }
 
         private static void WriteJson(Stream output, int status, string reason, string json, string allowOrigin, bool keepAlive) {

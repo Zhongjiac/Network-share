@@ -603,6 +603,7 @@
                             }
                         };
                         TransferManager.uploadTasks.push(task);
+                        TransferManager.pages.upload = 0;
                         TransferManager.openDrawer('upload');
                         changed = true;
                     }
@@ -1097,6 +1098,199 @@
 
         executeTransfer(generation) {
             if (!this.isCurrent(generation)) return;
+            const offset = this.serverOffset;
+            /* >= 32 MiB 的全新上传优先走 4 路并发分片按偏移直写，突破手机浏览器单 TCP 流上限 */
+            if (offset === 0 && this.totalBytes >= 32 * 1024 * 1024) {
+                this.executeParallelTransfer(generation);
+                return;
+            }
+            this.executeSingleTransfer(generation);
+        }
+
+        async executeParallelTransfer(generation) {
+            if (!this.isCurrent(generation)) return;
+            const base = await DownloadProgressSync.getParallelUploadBase();
+            if (!this.isCurrent(generation)) return;
+            if (!base) {
+                this.executeSingleTransfer(generation);
+                return;
+            }
+
+            const relPath = DownloadProgressSync.extractRelativePath(this.targetUrl);
+            if (!relPath) {
+                this.executeSingleTransfer(generation);
+                return;
+            }
+
+            let uploadId = '';
+            try {
+                const initResp = await fetch(
+                    `${base}/__ul/init?path=${encodeURIComponent(relPath)}&size=${this.totalBytes}`,
+                    { method: 'POST', cache: 'no-store' }
+                );
+                if (!this.isCurrent(generation)) return;
+                if (!initResp.ok) throw new Error(`init HTTP ${initResp.status}`);
+                const initData = await initResp.json();
+                if (!initData || !initData.ok || !initData.uploadId) {
+                    throw new Error((initData && initData.message) || '初始化并发上传失败');
+                }
+                uploadId = initData.uploadId;
+            } catch (_) {
+                /* 并发通道不可用时无缝回退单流 dufs 上传 */
+                if (this.isCurrent(generation)) {
+                    this.executeSingleTransfer(generation);
+                }
+                return;
+            }
+
+            this.attempted = true;
+            this.parallelSession = { base, uploadId };
+            this.parallelXhrs = new Set();
+
+            const CHUNK_SIZE = 8 * 1024 * 1024;
+            const CONCURRENCY = 4;
+            const chunks = [];
+            for (let start = 0, idx = 0; start < this.totalBytes; start += CHUNK_SIZE, idx++) {
+                chunks.push({ index: idx, start, end: Math.min(start + CHUNK_SIZE, this.totalBytes) });
+            }
+
+            const chunkLoaded = new Array(chunks.length).fill(0);
+            let nextIdx = 0;
+            let lastTime = performance.now();
+            let lastLoaded = 0;
+
+            const updateAggregatedProgress = (force = false) => {
+                if (!this.isCurrent(generation)) return;
+                let totalLoaded = 0;
+                for (let i = 0; i < chunkLoaded.length; i++) totalLoaded += chunkLoaded[i];
+                this.uploadedBytes = Math.min(totalLoaded, this.totalBytes);
+                const now = performance.now();
+                if (force || now - lastTime >= 200) {
+                    const dt = Math.max(1, now - lastTime);
+                    this.speed = Math.max(0, (this.uploadedBytes - lastLoaded) * 1000 / dt);
+                    this.eta = this.speed ? (this.totalBytes - this.uploadedBytes) / this.speed : 0;
+                    lastTime = now;
+                    lastLoaded = this.uploadedBytes;
+                    TransferManager.updateTaskProgressDOM(this);
+                }
+            };
+
+            const sendOneChunk = (chunk) => new Promise((resolve, reject) => {
+                if (!this.isCurrent(generation)) {
+                    reject(new Error('ABORTED'));
+                    return;
+                }
+                const xhr = new XMLHttpRequest();
+                this.parallelXhrs.add(xhr);
+                const chunkLen = chunk.end - chunk.start;
+                let idleTimer = null;
+                const clearIdle = () => { if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; } };
+                const armIdle = () => {
+                    clearIdle();
+                    idleTimer = setTimeout(() => {
+                        try { xhr.abort(); } catch (_) { }
+                        reject(new Error('分片上传超时（60 s）'));
+                    }, TRANSFER_LIMITS.idleMs);
+                };
+                const cleanup = () => {
+                    clearIdle();
+                    if (this.parallelXhrs) this.parallelXhrs.delete(xhr);
+                };
+
+                /* 采用标准 CORS Simple Request（POST + text/plain），消除每片跨域 OPTIONS 预检停顿 */
+                xhr.open('POST', `${base}/__ul/chunk?id=${encodeURIComponent(uploadId)}&offset=${chunk.start}`, true);
+                xhr.upload.onprogress = (ev) => {
+                    if (!this.isCurrent(generation)) return;
+                    armIdle();
+                    chunkLoaded[chunk.index] = Math.min(ev.loaded, chunkLen);
+                    updateAggregatedProgress(false);
+                };
+                xhr.onload = () => {
+                    cleanup();
+                    if (!this.isCurrent(generation)) {
+                        reject(new Error('ABORTED'));
+                        return;
+                    }
+                    if (xhr.status >= 200 && xhr.status < 300) {
+                        chunkLoaded[chunk.index] = chunkLen;
+                        updateAggregatedProgress(false);
+                        resolve();
+                    } else {
+                        reject(new Error(`分片 HTTP ${xhr.status}`));
+                    }
+                };
+                xhr.onerror = () => { cleanup(); reject(new Error('分片网络中断')); };
+                xhr.onabort = () => { cleanup(); reject(new Error('ABORTED')); };
+                armIdle();
+                try {
+                    const rawSlice = this.file.slice(chunk.start, chunk.end);
+                    xhr.send(new Blob([rawSlice], { type: 'text/plain' }));
+                } catch (err) {
+                    cleanup();
+                    reject(err);
+                }
+            });
+
+            const sendChunkWithRetry = async (chunk) => {
+                const maxTries = 3;
+                for (let attempt = 1; attempt <= maxTries; attempt++) {
+                    if (!this.isCurrent(generation)) throw new Error('ABORTED');
+                    try {
+                        chunkLoaded[chunk.index] = 0;
+                        await sendOneChunk(chunk);
+                        return;
+                    } catch (err) {
+                        if (!this.isCurrent(generation) || (err && err.message === 'ABORTED')) {
+                            throw new Error('ABORTED');
+                        }
+                        if (attempt >= maxTries) throw err;
+                        chunkLoaded[chunk.index] = 0;
+                        await new Promise(r => setTimeout(r, 500 * attempt));
+                    }
+                }
+            };
+
+            const worker = async () => {
+                while (this.isCurrent(generation)) {
+                    const idx = nextIdx++;
+                    if (idx >= chunks.length) return;
+                    await sendChunkWithRetry(chunks[idx]);
+                }
+            };
+
+            try {
+                const workers = [];
+                const workerCount = Math.min(CONCURRENCY, chunks.length);
+                for (let i = 0; i < workerCount; i++) workers.push(worker());
+                await Promise.all(workers);
+
+                if (!this.isCurrent(generation)) return;
+                updateAggregatedProgress(true);
+
+                const commitResp = await fetch(
+                    `${base}/__ul/commit?id=${encodeURIComponent(uploadId)}`,
+                    { method: 'POST', cache: 'no-store' }
+                );
+                if (!this.isCurrent(generation)) return;
+                if (!commitResp.ok) throw new Error(`提交落盘失败（HTTP ${commitResp.status}）`);
+                const commitData = await commitResp.json();
+                if (!commitData || !commitData.ok) {
+                    throw new Error((commitData && commitData.message) || '提交落盘失败');
+                }
+                if (commitData.filename && commitData.filename !== this.filename) {
+                    this.filename = commitData.filename;
+                }
+                this.parallelSession = null;
+                this.serverOffset = this.uploadedBytes = this.totalBytes;
+                this.complete(generation);
+            } catch (err) {
+                if (!this.isCurrent(generation) || (err && err.message === 'ABORTED')) return;
+                this.fail(generation, (err && err.message) ? err.message : '并发上传失败');
+            }
+        }
+
+        executeSingleTransfer(generation) {
+            if (!this.isCurrent(generation)) return;
             const xhr = this.xhr = new XMLHttpRequest();
             const offset = this.serverOffset;
             const isStream = (offset === 0);
@@ -1219,6 +1413,23 @@
             const xhr = this.xhr;
             this.xhr = null;
             if (xhr) xhr.abort();
+            if (this.parallelXhrs) {
+                for (const pxhr of this.parallelXhrs) {
+                    try { pxhr.abort(); } catch (_) { }
+                }
+                this.parallelXhrs.clear();
+            }
+            if (this.parallelSession) {
+                const { base, uploadId } = this.parallelSession;
+                this.parallelSession = null;
+                try {
+                    fetch(`${base}/__ul/abort?id=${encodeURIComponent(uploadId)}`, {
+                        method: 'POST',
+                        cache: 'no-store',
+                        keepalive: true
+                    }).catch(() => { });
+                } catch (_) { }
+            }
             this.speed = this.eta = 0;
         }
 
@@ -1461,6 +1672,7 @@
     const DownloadProgressSync = {
         port: null,
         baseUrl: null,
+        parallelUpload: false,
         lastProbeAt: 0,
         lastFailReason: '',
         pollTimer: null,
@@ -1508,6 +1720,7 @@
                     if (!data || !data.ok) throw new Error('probe invalid');
                     this.port = dlPort;
                     this.baseUrl = candidate;
+                    this.parallelUpload = Boolean(data.parallel_upload);
                     this.lastProbeAt = now;
                     this.lastFailReason = '';
                     return candidate;
@@ -1515,14 +1728,21 @@
                     clearTimeout(timer);
                     this.baseUrl = null;
                     this.port = null;
+                    this.parallelUpload = false;
                     this.lastFailReason = `无法连接进度通道端口 ${dlPort}，请在电脑端点击「一键放行防火墙」`;
                     return null;
                 }
             } catch (_) {
                 this.baseUrl = null;
                 this.port = null;
+                this.parallelUpload = false;
                 return null;
             }
+        },
+
+        async getParallelUploadBase() {
+            const base = await this.ensureReady();
+            return (base && this.parallelUpload) ? base : null;
         },
 
         async buildTrackedUrl(fileUrl, trackId) {
@@ -2217,6 +2437,7 @@
                 targets.add(key);
                 if (this.suspended) task.status = 'paused';
                 this.uploadTasks.push(task);
+                this.pages.upload = 0;
                 if (i % 100 === 99) {
                     this.scheduleNext();
                     await new Promise(resolve => setTimeout(resolve, 0));
@@ -2237,6 +2458,7 @@
             const task = new DownloadTask(filename, fileUrl, totalBytes);
             if (this.suspended && task.status === 'pending') task.status = 'paused';
             this.downloadTasks.push(task);
+            this.pages.download = 0;
             if (!defer) {
                 this.openDrawer('download');
                 this.scheduleNext();
@@ -2436,7 +2658,8 @@
 
         taskPage(type, tasks) {
             this.pages[type] = Math.min(this.pages[type], Math.max(0, Math.ceil(tasks.length / this.pageSize) - 1));
-            return tasks.slice(this.pages[type] * this.pageSize, (this.pages[type] + 1) * this.pageSize);
+            const ordered = tasks.slice().reverse();
+            return ordered.slice(this.pages[type] * this.pageSize, (this.pages[type] + 1) * this.pageSize);
         },
 
         taskPager(type, count) {

@@ -2,9 +2,9 @@
 <html lang="zh-CN" data-theme="light">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
     <title>LAN Fast Share - 局域网极速快传</title>
-    <link rel="stylesheet" href="__ASSETS_PREFIX__style.css?v=20261226_v24">
+    <link rel="stylesheet" href="__ASSETS_PREFIX__style.css?v=20261226_v25">
     <script>
         const __RAW_INDEX__ = "__INDEX_DATA__";
         const __RAW_PATH__ = "__PATH_PREFIX__";
@@ -323,20 +323,22 @@
                 <button class="modal-close" id="qrModalClose">✕</button>
             </div>
             <div class="modal-body qr-modal-content">
-                <div class="qr-interface-tabs" id="qrInterfaceTabs" style="display:none;">
-                    <!-- 多物理网卡切换胶囊动态渲染 -->
-                </div>
                 <div class="qr-code-box" id="modalQrCodeBox">
                     <!-- 动态生成矢量 SVG 二维码 -->
                 </div>
-                <div class="qr-url-box">
-                    <span id="modalQrUrlText"></span>
-                    <button class="copy-url-btn" id="copyUrlBtn">复制网址</button>
-                </div>
-                <div class="qr-tips">
-                    <p>✓ 确保手机连接同一 Wi-Fi 或路由器</p>
-                    <p>✓ 支持手机相机扫码、微信扫一扫直接秒开</p>
-                    <p>✓ 支持手机相册照片/视频原图免压缩上传</p>
+                <div class="qr-info-col">
+                    <div class="qr-interface-tabs" id="qrInterfaceTabs" style="display:none;">
+                        <!-- 多物理网卡切换胶囊动态渲染 -->
+                    </div>
+                    <div class="qr-url-box">
+                        <span id="modalQrUrlText"></span>
+                        <button class="copy-url-btn" id="copyUrlBtn">复制网址</button>
+                    </div>
+                    <div class="qr-tips">
+                        <p>✓ 确保手机连接同一 Wi-Fi 或路由器</p>
+                        <p>✓ 支持手机相机扫码、微信扫一扫直接秒开</p>
+                        <p>✓ 支持手机相册照片/视频原图免压缩上传</p>
+                    </div>
                 </div>
             </div>
         </div>
@@ -587,7 +589,7 @@
     <input type="file" id="hiddenCameraInput" accept="image/*" capture="environment" style="display:none;">
 
     <!-- 核心驱动脚本 (带版本防缓存戳，保证浏览器秒级加载最新引擎) -->
-    <script src="__ASSETS_PREFIX__qrcode.min.js?v=20261226_v24"></script>
-    <script src="__ASSETS_PREFIX__app.js?v=20261226_v24"></script>
+    <script src="__ASSETS_PREFIX__qrcode.min.js?v=20261226_v25"></script>
+    <script src="__ASSETS_PREFIX__app.js?v=20261226_v25"></script>
 </body>
 </html>

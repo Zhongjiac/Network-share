@@ -82,11 +82,16 @@
     -webkit-tap-highlight-color: transparent;
 }
 
+html {
+    scroll-padding-bottom: calc(88px + env(safe-area-inset-bottom, 0px));
+}
+
 body {
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
     background-color: var(--bg-base);
     color: var(--text-primary);
     min-height: 100vh;
+    min-height: 100dvh;
     overflow-x: hidden;
     position: relative;
     transition: background-color var(--transition-normal), color var(--transition-normal);
@@ -122,9 +127,13 @@ body {
     display: flex;
     flex-direction: column;
     min-height: 100vh;
+    min-height: 100dvh;
     max-width: 1440px;
     margin: 0 auto;
-    padding: 16px 24px 80px 24px;
+    padding: calc(16px + env(safe-area-inset-top, 0px))
+             calc(24px + env(safe-area-inset-right, 0px))
+             calc(88px + env(safe-area-inset-bottom, 0px))
+             calc(24px + env(safe-area-inset-left, 0px));
 }
 
 /* ==========================================================================
@@ -825,22 +834,27 @@ body {
    ========================================================================== */
 .batch-dock {
     position: fixed;
-    bottom: 24px;
+    bottom: calc(20px + env(safe-area-inset-bottom, 0px));
     left: 50%;
-    transform: translateX(-50%) translateY(120px);
+    transform: translateX(-50%) translateY(140px);
+    width: max-content;
+    max-width: calc(100vw - 24px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
     background: var(--bg-surface-elevated);
     backdrop-filter: var(--glass-blur);
     -webkit-backdrop-filter: var(--glass-blur);
     border: 1px solid var(--border-color);
     box-shadow: var(--shadow-xl);
     border-radius: var(--radius-full);
-    padding: 10px 24px;
+    padding: 10px 20px;
     display: flex;
     align-items: center;
-    gap: 20px;
+    gap: 16px;
     z-index: 1000;
     transition: transform var(--transition-normal);
+    overflow-x: auto;
+    scrollbar-width: none;
 }
+.batch-dock::-webkit-scrollbar { display: none; }
 .batch-dock.active {
     transform: translateX(-50%) translateY(0);
 }
@@ -848,6 +862,8 @@ body {
     display: flex;
     align-items: center;
     gap: 8px;
+    flex-shrink: 0;
+    white-space: nowrap;
 }
 .batch-badge {
     background: var(--primary);
@@ -856,15 +872,21 @@ body {
     border-radius: var(--radius-full);
     font-size: 12px;
     font-weight: 700;
+    white-space: nowrap;
+    flex-shrink: 0;
 }
 .batch-size {
     font-size: 13px;
     color: var(--text-secondary);
+    white-space: nowrap;
+    flex-shrink: 0;
 }
 .batch-actions {
     display: flex;
     align-items: center;
     gap: 8px;
+    flex-shrink: 0;
+    flex-wrap: nowrap;
 }
 .batch-btn {
     padding: 6px 14px;
@@ -873,6 +895,8 @@ body {
     font-weight: 600;
     cursor: pointer;
     border: none;
+    white-space: nowrap;
+    flex-shrink: 0;
     transition: all var(--transition-fast);
 }
 .batch-btn.primary { background: var(--primary); color: white; }
@@ -887,8 +911,8 @@ body {
    ========================================================================== */
 .transfer-capsule {
     position: fixed;
-    bottom: 24px;
-    right: 24px;
+    bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+    right: calc(20px + env(safe-area-inset-right, 0px));
     background: var(--bg-surface-elevated);
     border: 1px solid var(--border-color);
     box-shadow: var(--shadow-lg);
@@ -1292,7 +1316,10 @@ body {
     display: none;
     align-items: center;
     justify-content: center;
-    padding: 20px;
+    padding: calc(16px + env(safe-area-inset-top, 0px))
+             calc(16px + env(safe-area-inset-right, 0px))
+             calc(16px + env(safe-area-inset-bottom, 0px))
+             calc(16px + env(safe-area-inset-left, 0px));
 }
 .modal-overlay.active {
     display: flex;
@@ -1305,6 +1332,10 @@ body {
     border-radius: var(--radius-lg);
     width: 100%;
     max-width: 480px;
+    max-height: calc(100vh - 28px);
+    max-height: calc(100dvh - 28px);
+    display: flex;
+    flex-direction: column;
     overflow: hidden;
     animation: modalIn 0.25s cubic-bezier(0.16, 1, 0.3, 1);
 }
@@ -1319,6 +1350,7 @@ body {
     justify-content: space-between;
     padding: 16px 20px;
     border-bottom: 1px solid var(--border-color);
+    flex-shrink: 0;
 }
 .modal-header h3 {
     font-size: 16px;
@@ -1330,9 +1362,14 @@ body {
     font-size: 18px;
     color: var(--text-muted);
     cursor: pointer;
+    padding: 4px 6px;
+    line-height: 1;
 }
 .modal-body {
     padding: 20px;
+    overflow-y: auto;
+    min-height: 0;
+    -webkit-overflow-scrolling: touch;
 }
 .modal-footer {
     padding: 14px 20px;
@@ -1341,6 +1378,7 @@ body {
     align-items: center;
     justify-content: flex-end;
     gap: 10px;
+    flex-shrink: 0;
 }
 
 .prompt-input {
@@ -1378,6 +1416,15 @@ body {
     flex-direction: column;
     align-items: center;
     text-align: center;
+    gap: 14px;
+}
+.qr-info-col {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
 }
 .qr-interface-tabs {
     width: 100%;
@@ -1385,7 +1432,6 @@ body {
     flex-wrap: wrap;
     justify-content: center;
     gap: 8px;
-    margin-bottom: 14px;
 }
 .qr-nic-btn {
     padding: 5px 10px;
@@ -1414,11 +1460,21 @@ body {
 }
 .qr-code-box {
     background: #ffffff;
-    padding: 14px;
+    padding: 12px;
     border-radius: var(--radius-md);
     border: 1px solid var(--border-color);
-    margin-bottom: 16px;
     box-shadow: var(--shadow-sm);
+    flex-shrink: 0;
+}
+.qr-svg-wrap {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+}
+.qr-svg-wrap svg {
+    display: block;
+    max-width: 100%;
+    height: auto;
 }
 .qr-url-box {
     width: 100%;
@@ -1432,7 +1488,12 @@ body {
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 13px;
     color: var(--primary);
-    margin-bottom: 16px;
+}
+.qr-url-box span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 .copy-url-btn {
     background: var(--primary);
@@ -1443,12 +1504,14 @@ body {
     font-size: 12px;
     cursor: pointer;
     white-space: nowrap;
+    flex-shrink: 0;
 }
 .qr-tips {
+    width: 100%;
     text-align: left;
     font-size: 12px;
     color: var(--text-secondary);
-    line-height: 1.8;
+    line-height: 1.7;
 }
 
 /* 预览器 */
@@ -1459,7 +1522,8 @@ body {
     border-radius: var(--radius-lg);
     width: 90vw;
     max-width: 960px;
-    max-height: 85vh;
+    max-height: 88vh;
+    max-height: 88dvh;
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -1551,26 +1615,30 @@ body {
 .preview-pdf {
     width: 100%;
     height: 70vh;
+    height: 70dvh;
     border: 1px solid var(--border-color);
     border-radius: var(--radius-md);
     background: #ffffff;
 }
 .preview-img {
     max-width: 100%;
-    max-height: 70vh;
+    max-height: 72vh;
+    max-height: 72dvh;
     object-fit: contain;
     border-radius: var(--radius-md);
 }
 .preview-media {
     max-width: 100%;
-    max-height: 70vh;
+    max-height: 72vh;
+    max-height: 72dvh;
     border-radius: var(--radius-md);
     outline: none;
 }
 .preview-text-box {
     width: 100%;
     height: 100%;
-    max-height: 65vh;
+    max-height: 68vh;
+    max-height: 68dvh;
     overflow: auto;
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 13px;
@@ -1586,8 +1654,9 @@ body {
 /* Toast 提示 */
 .toast-container {
     position: fixed;
-    top: 24px;
-    right: 24px;
+    top: calc(18px + env(safe-area-inset-top, 0px));
+    right: calc(18px + env(safe-area-inset-right, 0px));
+    max-width: calc(100vw - 24px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
     z-index: 99999;
     display: flex;
     flex-direction: column;
@@ -1621,7 +1690,8 @@ body {
 /* 跨设备共享快贴板 */
 .clipboard-dialog {
     max-width: 560px;
-    max-height: 85vh;
+    max-height: calc(100vh - 28px);
+    max-height: calc(100dvh - 28px);
     display: flex;
     flex-direction: column;
 }
@@ -1639,7 +1709,7 @@ body {
     flex-direction: column;
     gap: 14px;
     overflow-y: auto;
-    max-height: calc(85vh - 64px);
+    min-height: 0;
 }
 .clipboard-composer {
     display: flex;
@@ -1817,6 +1887,9 @@ body {
     flex-direction: column;
     gap: 8px;
     margin-bottom: 12px;
+    overflow-y: auto;
+    min-height: 0;
+    -webkit-overflow-scrolling: touch;
 }
 .item-sheet-btn {
     width: 100%;
@@ -2222,7 +2295,15 @@ body {
     border-radius: 20px 20px 0 0;
     width: 100%;
     max-width: 540px;
-    padding: 18px 20px calc(18px + env(safe-area-inset-bottom, 0px)) 20px;
+    max-height: calc(100vh - 20px);
+    max-height: calc(100dvh - 20px);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    padding: 18px
+             calc(20px + env(safe-area-inset-right, 0px))
+             calc(18px + env(safe-area-inset-bottom, 0px))
+             calc(20px + env(safe-area-inset-left, 0px));
     animation: sheetSlideUp 0.28s cubic-bezier(0.16, 1, 0.3, 1);
 }
 @keyframes sheetSlideUp {
@@ -2520,4 +2601,634 @@ body {
     border-radius: var(--radius-sm);
     border: 1px solid var(--border-color);
     margin-left: 6px;
+}
+
+/* ==========================================================================
+   平板端中等宽度适配 (769px - 1180px，覆盖平板横屏/竖屏与大屏手机横屏)
+   ========================================================================== */
+@media (max-width: 1180px) and (min-width: 769px) {
+    .app-layout {
+        padding: calc(12px + env(safe-area-inset-top, 0px))
+                 calc(16px + env(safe-area-inset-right, 0px))
+                 calc(86px + env(safe-area-inset-bottom, 0px))
+                 calc(16px + env(safe-area-inset-left, 0px));
+    }
+
+    /* 顶部栏收紧间距，保持单行稳态 */
+    .app-header {
+        padding: 10px 14px;
+        gap: 10px;
+        margin-bottom: 12px;
+    }
+    .header-left {
+        gap: 10px;
+        min-width: 0;
+        flex: 1 1 auto;
+    }
+    .brand-logo {
+        font-size: 16px;
+        white-space: nowrap;
+    }
+    .logo-icon {
+        font-size: 20px;
+    }
+    .header-right {
+        gap: 6px;
+        flex-shrink: 0;
+    }
+    .icon-btn {
+        padding: 7px 10px;
+        font-size: 12.5px;
+        gap: 5px;
+        white-space: nowrap;
+    }
+    .header-transfer-btn {
+        padding: 7px 12px;
+        font-size: 12.5px;
+        white-space: nowrap;
+    }
+
+    /* 工具栏：允许面包屑紧凑伸缩与横向滚动，减少无谓折行 */
+    .app-toolbar {
+        padding: 10px 14px;
+        gap: 10px 12px;
+        margin-bottom: 12px;
+    }
+    .toolbar-left {
+        min-width: 0;
+        flex: 1 1 160px;
+        gap: 8px;
+        flex-wrap: nowrap;
+    }
+    .breadcrumbs {
+        flex: 1;
+        min-width: 0;
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        white-space: nowrap;
+        scrollbar-width: none;
+        font-size: 13.5px;
+    }
+    .breadcrumbs::-webkit-scrollbar { display: none; }
+    .toolbar-right {
+        gap: 8px;
+    }
+    .search-box input {
+        width: 150px;
+        padding: 6px 26px 6px 28px;
+        font-size: 12.5px;
+    }
+    .search-box input:focus {
+        width: 188px;
+    }
+    .search-mode-btn {
+        padding: 6px 8px;
+    }
+    .select-control {
+        padding: 6px 8px;
+        font-size: 12.5px;
+    }
+    .action-btn {
+        padding: 6px 11px;
+        font-size: 12.5px;
+        gap: 5px;
+    }
+
+    /* 表格列宽收敛，让文件名列更宽裕 */
+    .file-table th,
+    .file-table td {
+        padding: 10px 12px;
+    }
+    .col-checkbox { width: 40px; }
+    .col-size { width: 92px; }
+    .col-mtime { width: 142px; }
+    .col-actions { width: 142px; }
+
+    /* 网格视图更适合平板列数 */
+    .file-grid-wrapper { padding: 14px; }
+    .grid-container {
+        grid-template-columns: repeat(auto-fill, minmax(136px, 1fr));
+        gap: 12px;
+    }
+
+    /* 批量操作坞紧凑单行胶囊 + 避让右下角速度胶囊 */
+    .batch-dock {
+        padding: 8px 16px;
+        gap: 12px;
+    }
+    .batch-btn {
+        padding: 6px 12px;
+        font-size: 12.5px;
+    }
+    body.has-batch-dock .transfer-capsule {
+        opacity: 0;
+        pointer-events: none;
+        transform: translateY(16px);
+    }
+
+    /* 传输抽屉宽度自适应 */
+    .transfer-drawer {
+        width: min(440px, 85vw);
+        padding-right: env(safe-area-inset-right, 0px);
+    }
+}
+
+/* 较窄平板竖屏 / 小横屏 (769px - 960px)：隐藏冗余装饰文本确保顶部单行 */
+@media (max-width: 960px) and (min-width: 769px) {
+    .stat-badge { display: none; }
+    .network-text { display: none; }
+    .network-badge {
+        padding: 4px;
+        background: transparent;
+    }
+    .col-mtime { width: 126px; font-size: 12px; }
+    .col-size { width: 84px; font-size: 12px; }
+    .col-actions { width: 128px; }
+    .row-action-btn .btn-label { display: none; }
+    .batch-dock {
+        padding: 7px 12px;
+        gap: 8px;
+    }
+    .batch-btn {
+        padding: 6px 10px;
+        font-size: 12px;
+    }
+}
+
+/* ==========================================================================
+   触控设备交互优化 (平板 / 手机横竖屏防误触)
+   ========================================================================== */
+@media (pointer: coarse) {
+    .row-action-btn {
+        min-width: 34px;
+        min-height: 34px;
+        padding: 5px 8px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+    }
+    .row-checkbox,
+    .grid-checkbox,
+    #selectAllCheckbox {
+        width: 20px;
+        height: 20px;
+    }
+    .row-checkbox:checked::after,
+    .grid-checkbox:checked::after,
+    #selectAllCheckbox:checked::after {
+        left: 6px;
+        top: 2px;
+    }
+    .modal-close,
+    .action-sheet-close {
+        min-width: 36px;
+        min-height: 36px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+    }
+    .transfer-capsule {
+        display: none;
+    }
+    .transfer-capsule.has-active {
+        display: flex;
+    }
+}
+
+/* ==========================================================================
+   横屏矮视口专项适配 (手机横屏 / 小尺寸平板横屏，高度 <= 620px)
+   置于 @media (max-width: 768px) 之后以覆盖手机横屏时的竖屏双行/2列样式
+   ========================================================================== */
+@media (orientation: landscape) and (max-height: 620px) {
+    html {
+        scroll-padding-bottom: calc(68px + env(safe-area-inset-bottom, 0px));
+    }
+
+    .app-layout {
+        padding: calc(8px + env(safe-area-inset-top, 0px))
+                 calc(12px + env(safe-area-inset-right, 0px))
+                 calc(68px + env(safe-area-inset-bottom, 0px))
+                 calc(12px + env(safe-area-inset-left, 0px));
+    }
+
+    /* 顶部导航栏：强制紧凑单行，大幅压缩垂直占用 */
+    .app-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: nowrap;
+        padding: 7px 12px;
+        margin-bottom: 8px;
+        gap: 8px;
+        border-radius: 12px;
+    }
+    .header-left {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: nowrap;
+        min-width: 0;
+    }
+    .header-right {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-shrink: 0;
+    }
+    .brand-group {
+        display: inline-flex;
+        gap: 6px;
+        flex-shrink: 0;
+    }
+    .brand-logo {
+        font-size: 14.5px;
+        gap: 5px;
+        white-space: nowrap;
+    }
+    .logo-icon { font-size: 17px; }
+    .network-badge {
+        padding: 3px 6px;
+        font-size: 11px;
+    }
+    .network-text,
+    .stat-badge {
+        display: none;
+    }
+    .header-tool-btn,
+    .icon-btn {
+        width: auto;
+        padding: 5px 9px;
+        font-size: 12px;
+        gap: 4px;
+        border-radius: 8px;
+        white-space: nowrap;
+    }
+    .header-transfer-btn {
+        padding: 5px 11px;
+        font-size: 12px;
+        border-radius: 8px;
+        white-space: nowrap;
+    }
+
+    /* 工具栏：紧凑排布，尽量减少垂直高度 */
+    .app-toolbar {
+        padding: 7px 12px;
+        gap: 6px 10px;
+        margin-bottom: 8px;
+        border-radius: 12px;
+    }
+    .toolbar-left {
+        width: auto;
+        min-width: 0;
+        flex: 0 1 auto;
+        max-width: 220px;
+        gap: 6px;
+        flex-wrap: nowrap;
+    }
+    .breadcrumbs {
+        flex: 1;
+        min-width: 0;
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        white-space: nowrap;
+        scrollbar-width: none;
+        font-size: 12.5px;
+    }
+    .breadcrumbs::-webkit-scrollbar { display: none; }
+    .toolbar-right {
+        width: auto;
+        flex: 1 1 auto;
+        gap: 6px;
+        flex-wrap: wrap;
+        justify-content: flex-end;
+    }
+    .search-wrapper {
+        width: auto;
+        flex: 0 1 auto;
+    }
+    .search-box input {
+        width: 136px;
+        padding: 5px 24px 5px 26px;
+        font-size: 12px;
+    }
+    .search-box input:focus {
+        width: 170px;
+    }
+    .search-mode-btn {
+        padding: 5px 7px;
+        font-size: 11.5px;
+    }
+    .dropdown-wrapper {
+        flex: 0 0 auto;
+    }
+    .select-control {
+        width: auto;
+        padding: 5px 8px;
+        font-size: 12px;
+    }
+    .view-btn {
+        padding: 4px 8px;
+        font-size: 13px;
+    }
+    .action-btn-group {
+        width: auto;
+        display: flex;
+        align-items: center;
+        gap: 5px;
+    }
+    .action-btn {
+        width: auto;
+        flex-direction: row;
+        padding: 5px 9px;
+        font-size: 12px;
+        gap: 4px;
+        border-radius: 8px;
+    }
+    .action-ico { font-size: 13px; }
+
+    /* 文件列表：压缩行高让首屏显示更多文件 */
+    .app-main { border-radius: 12px; }
+    .file-table th {
+        padding: 7px 10px;
+        font-size: 12px;
+    }
+    .file-table td {
+        padding: 7px 10px;
+        font-size: 12.5px;
+    }
+    .file-icon { font-size: 18px; }
+
+    /* 网格视图：横屏 4-5 列紧凑卡片 */
+    .file-grid-wrapper { padding: 10px; }
+    .grid-container {
+        grid-template-columns: repeat(auto-fill, minmax(126px, 1fr));
+        gap: 8px;
+    }
+    .grid-card { padding: 8px; }
+    .grid-thumb-box {
+        width: 68px;
+        height: 68px;
+        margin-bottom: 6px;
+    }
+
+    /* 空目录与拖拽遮罩 */
+    .empty-state {
+        padding: 24px 16px;
+    }
+    .empty-icon {
+        font-size: 38px;
+        margin-bottom: 8px;
+    }
+    .empty-state h3 { font-size: 15px; }
+    .drop-content {
+        padding: 20px 32px;
+    }
+    .drop-icon {
+        font-size: 40px;
+        margin-bottom: 8px;
+    }
+
+    /* 底部批量操作坞：横屏强制单行紧凑胶囊，永不折行撑高 */
+    .batch-dock {
+        width: max-content;
+        max-width: calc(100vw - 20px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
+        bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+        border-radius: var(--radius-full);
+        padding: 6px 12px;
+        flex-direction: row;
+        align-items: center;
+        gap: 10px;
+    }
+    .batch-info {
+        justify-content: flex-start;
+        gap: 6px;
+    }
+    .batch-badge {
+        padding: 3px 8px;
+        font-size: 11.5px;
+    }
+    .batch-size { font-size: 12px; }
+    .batch-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+    }
+    .batch-btn {
+        padding: 5px 10px;
+        font-size: 12px;
+        border-radius: var(--radius-full);
+    }
+
+    /* 速度胶囊与批量操作坞防碰撞 */
+    .transfer-capsule {
+        bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+        right: calc(12px + env(safe-area-inset-right, 0px));
+        padding: 6px 12px;
+        gap: 8px;
+    }
+    body.has-batch-dock .transfer-capsule {
+        opacity: 0;
+        pointer-events: none;
+        transform: translateY(16px);
+    }
+
+    /* 传输任务中心抽屉：紧凑头部与任务列表 */
+    .transfer-drawer {
+        width: min(440px, 86vw);
+        padding-right: env(safe-area-inset-right, 0px);
+    }
+    .drawer-header {
+        padding: calc(10px + env(safe-area-inset-top, 0px)) 14px 8px 14px;
+        gap: 6px;
+    }
+    .drawer-title h3 { font-size: 14.5px; }
+    .drawer-close-btn { width: 30px; height: 30px; }
+    .drawer-action-btn { padding: 5px 6px; font-size: 11.5px; }
+    .tab-btn { padding: 8px 8px; font-size: 12.5px; }
+    .drawer-body { padding: 10px 12px calc(16px + env(safe-area-inset-bottom, 0px)) 12px; }
+    .task-card { padding: 10px 12px; gap: 7px; }
+    .task-empty-state {
+        margin-top: 8px;
+        padding: 18px 14px;
+        gap: 6px;
+    }
+    .empty-task-icon { width: 40px; height: 40px; font-size: 18px; }
+
+    /* 全部通用弹窗：压缩头尾内边距 + dvh 滚动保护 */
+    .modal-overlay {
+        padding: calc(10px + env(safe-area-inset-top, 0px))
+                 calc(12px + env(safe-area-inset-right, 0px))
+                 calc(10px + env(safe-area-inset-bottom, 0px))
+                 calc(12px + env(safe-area-inset-left, 0px));
+    }
+    .modal-dialog {
+        max-height: calc(100vh - 20px);
+        max-height: calc(100dvh - 20px);
+    }
+    .modal-header { padding: 10px 16px; }
+    .modal-header h3 { font-size: 14.5px; }
+    .modal-body { padding: 12px 16px; }
+    .modal-footer { padding: 10px 16px; }
+
+    /* 手机扫码弹窗：横屏切换左右双栏一屏完整展示 */
+    #qrModal .modal-dialog {
+        max-width: min(640px, 92vw);
+    }
+    .qr-modal-content {
+        flex-direction: row;
+        align-items: center;
+        text-align: left;
+        gap: 18px;
+    }
+    .qr-code-box {
+        padding: 10px;
+    }
+    .qr-svg-wrap svg {
+        width: 152px;
+        height: 152px;
+    }
+    .qr-info-col {
+        flex: 1;
+        align-items: flex-start;
+        gap: 10px;
+    }
+    .qr-interface-tabs {
+        justify-content: flex-start;
+        gap: 6px;
+    }
+    .qr-url-box {
+        padding: 8px 10px;
+        font-size: 12px;
+    }
+    .qr-tips {
+        font-size: 11.5px;
+        line-height: 1.55;
+    }
+
+    /* 跨设备共享快贴板：横屏切换左右双栏 */
+    .clipboard-dialog {
+        max-width: min(760px, 94vw);
+    }
+    .clipboard-body {
+        flex-direction: row;
+        align-items: stretch;
+        gap: 14px;
+        overflow: hidden;
+    }
+    .clipboard-composer {
+        flex: 0 0 44%;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+    }
+    .clipboard-textarea {
+        flex: 1;
+        min-height: 90px;
+        resize: none;
+    }
+    .clipboard-list {
+        flex: 1;
+        min-width: 0;
+        overflow-y: auto;
+        padding-right: 2px;
+    }
+
+    /* 移动端目录上传助手 & 下载设置 & 文件定位弹窗 */
+    .mobile-folder-dialog,
+    .download-settings-dialog {
+        max-width: min(640px, 92vw);
+    }
+    .mobile-folder-tip {
+        margin-bottom: 10px;
+        padding: 8px 12px;
+        font-size: 12px;
+    }
+    .mobile-upload-cards { gap: 8px; }
+    .mobile-card { padding: 10px 12px; gap: 10px; }
+    .mobile-card-icon { font-size: 22px; }
+    .mobile-card-title { font-size: 13.5px; }
+    .mobile-card-desc { font-size: 11.5px; }
+    .download-settings-body { padding: 12px 16px; gap: 12px; }
+    .setting-radio-card { padding: 10px 12px; }
+    .download-location-body { padding: 14px 16px; gap: 8px; }
+    .location-icon-box { width: 42px; height: 42px; font-size: 22px; border-radius: 12px; }
+
+    /* 在线多媒体预览器：最大化媒体可视面积 */
+    .preview-container {
+        width: min(94vw, 1080px);
+        max-height: 94vh;
+        max-height: 94dvh;
+    }
+    .preview-header { padding: 8px 14px; }
+    .preview-title { font-size: 13.5px; }
+    .preview-body { padding: 10px 48px; }
+    .preview-img,
+    .preview-media {
+        max-height: calc(94dvh - 66px);
+    }
+    .preview-pdf {
+        height: calc(94dvh - 66px);
+    }
+    .preview-text-box {
+        max-height: calc(94dvh - 66px);
+        padding: 10px 12px;
+        font-size: 12px;
+    }
+    .preview-nav-btn.prev { left: calc(8px + env(safe-area-inset-left, 0px)); }
+    .preview-nav-btn.next { right: calc(8px + env(safe-area-inset-right, 0px)); }
+
+    /* 底部快捷媒体上传抽屉：改为 4 列单行横排 */
+    .action-sheet-panel {
+        max-width: min(680px, 94vw);
+        padding: 12px
+                 calc(16px + env(safe-area-inset-right, 0px))
+                 calc(12px + env(safe-area-inset-bottom, 0px))
+                 calc(16px + env(safe-area-inset-left, 0px));
+        border-radius: 16px 16px 0 0;
+    }
+    .action-sheet-header {
+        padding-bottom: 10px;
+        margin-bottom: 10px;
+    }
+    .media-grid {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 8px;
+        margin-bottom: 10px;
+    }
+    .media-grid-item {
+        padding: 10px 6px;
+        border-radius: 12px;
+    }
+    .media-icon-box {
+        width: 38px;
+        height: 38px;
+        font-size: 20px;
+        margin-bottom: 6px;
+        border-radius: 10px;
+    }
+    .media-title { font-size: 12.5px; }
+    .media-subtitle { font-size: 10.5px; }
+    .action-sheet-cancel { padding: 9px 0; font-size: 13px; }
+    .item-sheet-btn { padding: 9px 12px; font-size: 13px; }
+
+    /* Toast 避让右上角与宽度收敛 */
+    .toast-container {
+        top: calc(10px + env(safe-area-inset-top, 0px));
+        right: calc(10px + env(safe-area-inset-right, 0px));
+    }
+    .toast {
+        padding: 8px 14px;
+        font-size: 12px;
+    }
+}
+
+/* 极端矮横屏 (如手机横屏 360px - 460px 高)：进一步收紧二维码与预览内边距 */
+@media (orientation: landscape) and (max-height: 460px) {
+    .qr-svg-wrap svg {
+        width: 128px;
+        height: 128px;
+    }
+    .clipboard-textarea {
+        min-height: 64px;
+    }
 }

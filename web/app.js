@@ -3383,6 +3383,7 @@
     function updateBatchDock() {
         const dock = document.getElementById('batchDock');
         const count = state.selectedPaths.size;
+        document.body.classList.toggle('has-batch-dock', count > 0);
         if (count > 0) {
             dock.classList.add('active');
             document.getElementById('batchSelectedCount').innerText = `已选 ${count} 项`;
@@ -3812,7 +3813,7 @@
         }
 
         container.innerHTML = `
-            <div style="display:flex;justify-content:center;align-items:center;background:#ffffff;padding:12px;border-radius:12px;border:1px solid var(--border,#e2e8f0);box-shadow:0 4px 12px rgba(0,0,0,0.05);margin:0 auto;max-width:234px;">
+            <div class="qr-svg-wrap">
                 ${svgHtml}
             </div>
         `;

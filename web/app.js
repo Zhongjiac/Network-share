@@ -7,596 +7,26 @@
 (function () {
     'use strict';
 
-    // === 内置纯原生离线二维码算法引擎 (Reed-Solomon 纠错与 SVG 生成) ===
-    /**
- * @file qrcode.min.js
- * @brief 纯原生离线二维码生成引擎 (基于经典自包含 QR Code 算法)
- * @details 100% 离线运行，零外部网络与 CDN 依赖，支持生成高保真矢量 SVG 与 Canvas。
- */
-    (function (global) {
-        // -------------------------------------------------------------------------
-        // 核心数据结构与数学模型 (GF(256) 域与 Reed-Solomon 纠错)
-        // -------------------------------------------------------------------------
-        function QRPolynomial(num, shift) {
-            if (num.length === undefined) throw new Error(num.length + "/" + shift);
-            var offset = 0;
-            while (offset < num.length && num[offset] === 0) offset++;
-            this.num = new Array(num.length - offset + shift);
-            for (var i = 0; i < num.length - offset; i++) this.num[i] = num[i + offset];
-            for (var j = num.length - offset; j < this.num.length; j++) this.num[j] = 0;
-        }
-        QRPolynomial.prototype = {
-            get: function (index) { return this.num[index]; },
-            getLength: function () { return this.num.length; },
-            multiply: function (e) {
-                var num = new Array(this.getLength() + e.getLength() - 1);
-                for (var i = 0; i < num.length; i++) num[i] = 0;
-                for (var i = 0; i < this.getLength(); i++) {
-                    for (var j = 0; j < e.getLength(); j++) {
-                        num[i + j] ^= QRMath.gmult(this.get(i), e.get(j));
-                    }
-                }
-                return new QRPolynomial(num, 0);
-            },
-            mod: function (e) {
-                if (this.getLength() - e.getLength() < 0) return this;
-                var ratio = QRMath.glog(this.get(0)) - QRMath.glog(e.get(0));
-                var num = new Array(this.getLength());
-                for (var i = 0; i < this.getLength(); i++) num[i] = this.get(i);
-                for (var i = 0; i < e.getLength(); i++) {
-                    num[i] ^= QRMath.gexp(QRMath.glog(e.get(i)) + ratio);
-                }
-                return new QRPolynomial(num, 0).mod(e);
-            }
-        };
-
-        var QRMath = {
-            glog: function (n) {
-                if (n < 1) throw new Error("glog(" + n + ")");
-                return QRMath.LOG_TABLE[n];
-            },
-            gexp: function (n) {
-                while (n < 0) n += 255;
-                while (n >= 255) n -= 255;
-                return QRMath.EXP_TABLE[n];
-            },
-            gmult: function (n, m) {
-                if (n === 0 || m === 0) return 0;
-                return QRMath.gexp(QRMath.glog(n) + QRMath.glog(m));
-            },
-            EXP_TABLE: new Array(256),
-            LOG_TABLE: new Array(256)
-        };
-        for (var i = 0; i < 8; i++) QRMath.EXP_TABLE[i] = 1 << i;
-        for (var i = 8; i < 256; i++) QRMath.EXP_TABLE[i] = QRMath.EXP_TABLE[i - 4] ^ QRMath.EXP_TABLE[i - 5] ^ QRMath.EXP_TABLE[i - 6] ^ QRMath.EXP_TABLE[i - 8];
-        for (var i = 0; i < 255; i++) QRMath.LOG_TABLE[QRMath.EXP_TABLE[i]] = i;
-
-        var QRMode = { MODE_NUMBER: 1 << 0, MODE_ALPHA_NUM: 1 << 1, MODE_8BIT_BYTE: 1 << 2, MODE_KANJI: 1 << 3 };
-        var QRErrorCorrectLevel = { L: 1, M: 0, Q: 3, H: 2 };
-        var QRMaskPattern = { PATTERN000: 0, PATTERN001: 1, PATTERN010: 2, PATTERN011: 3, PATTERN100: 4, PATTERN101: 5, PATTERN110: 6, PATTERN111: 7 };
-
-        function QRRSBlock(totalCount, dataCount) {
-            this.totalCount = totalCount;
-            this.dataCount = dataCount;
-        }
-        QRRSBlock.RS_BLOCK_TABLE = [
-            [1, 26, 19], [1, 26, 16], [1, 26, 13], [1, 26, 9],
-            [1, 44, 34], [1, 44, 28], [1, 44, 22], [1, 44, 16],
-            [1, 70, 55], [1, 70, 44], [2, 35, 17], [2, 35, 13],
-            [1, 100, 80], [2, 50, 32], [2, 50, 24], [4, 25, 9],
-            [1, 134, 108], [2, 67, 43], [2, 33, 15, 2, 34, 16], [2, 33, 11, 2, 34, 12],
-            [2, 86, 68], [4, 43, 27], [4, 43, 19], [4, 43, 15],
-            [2, 98, 78], [4, 49, 31], [2, 32, 14, 4, 33, 15], [4, 39, 13, 1, 40, 14],
-            [2, 121, 97], [2, 60, 38, 2, 61, 39], [4, 40, 18, 2, 41, 19], [4, 40, 14, 2, 41, 15],
-            [2, 146, 116], [3, 58, 36, 2, 59, 37], [4, 36, 16, 4, 37, 17], [4, 36, 12, 4, 37, 13],
-            [2, 86, 68, 2, 87, 69], [4, 69, 43, 1, 70, 44], [6, 43, 19, 2, 44, 20], [6, 43, 15, 2, 44, 16]
-        ];
-        QRRSBlock.getRSBlocks = function (typeNumber, errorCorrectLevel) {
-            var rsBlock = QRRSBlock.getRsBlockTable(typeNumber, errorCorrectLevel);
-            if (rsBlock === undefined) throw new Error("bad rs block @ typeNumber:" + typeNumber + "/errorCorrectLevel:" + errorCorrectLevel);
-            var length = rsBlock.length / 3;
-            var list = [];
-            for (var i = 0; i < length; i++) {
-                var count = rsBlock[i * 3 + 0];
-                var totalCount = rsBlock[i * 3 + 1];
-                var dataCount = rsBlock[i * 3 + 2];
-                for (var j = 0; j < count; j++) list.push(new QRRSBlock(totalCount, dataCount));
-            }
-            return list;
-        };
-        QRRSBlock.getRsBlockTable = function (typeNumber, errorCorrectLevel) {
-            switch (errorCorrectLevel) {
-                case QRErrorCorrectLevel.L: return QRRSBlock.RS_BLOCK_TABLE[(typeNumber - 1) * 4 + 0];
-                case QRErrorCorrectLevel.M: return QRRSBlock.RS_BLOCK_TABLE[(typeNumber - 1) * 4 + 1];
-                case QRErrorCorrectLevel.Q: return QRRSBlock.RS_BLOCK_TABLE[(typeNumber - 1) * 4 + 2];
-                case QRErrorCorrectLevel.H: return QRRSBlock.RS_BLOCK_TABLE[(typeNumber - 1) * 4 + 3];
-                default: return undefined;
-            }
-        };
-
-        function QRBitBuffer() {
-            this.buffer = [];
-            this.length = 0;
-        }
-        QRBitBuffer.prototype = {
-            get: function (index) {
-                var bufIndex = Math.floor(index / 8);
-                return ((this.buffer[bufIndex] >>> (7 - index % 8)) & 1) === 1;
-            },
-            put: function (num, length) {
-                for (var i = 0; i < length; i++) {
-                    this.putBit(((num >>> (length - i - 1)) & 1) === 1);
-                }
-            },
-            getLengthInBits: function () { return this.length; },
-            putBit: function (bit) {
-                var bufIndex = Math.floor(this.length / 8);
-                if (this.buffer.length <= bufIndex) this.buffer.push(0);
-                if (bit) this.buffer[bufIndex] |= (0x80 >>> (this.length % 8));
-                this.length++;
-            }
-        };
-
-        function QR8bitByte(data) {
-            this.mode = QRMode.MODE_8BIT_BYTE;
-            this.data = data;
-            this.parsedData = [];
-            // UTF-8 编码转换
-            for (var i = 0, l = this.data.length; i < l; i++) {
-                var byteArray = [];
-                var code = this.data.charCodeAt(i);
-                if (code > 0x10000) {
-                    byteArray[0] = 0xF0 | ((code & 0x1C0000) >>> 18);
-                    byteArray[1] = 0x80 | ((code & 0x3F000) >>> 12);
-                    byteArray[2] = 0x80 | ((code & 0xFC0) >>> 6);
-                    byteArray[3] = 0x80 | (code & 0x3F);
-                } else if (code > 0x800) {
-                    byteArray[0] = 0xE0 | ((code & 0xF000) >>> 12);
-                    byteArray[1] = 0x80 | ((code & 0xFC0) >>> 6);
-                    byteArray[2] = 0x80 | (code & 0x3F);
-                } else if (code > 0x7F) {
-                    byteArray[0] = 0xC0 | ((code & 0x7C0) >>> 6);
-                    byteArray[1] = 0x80 | (code & 0x3F);
-                } else {
-                    byteArray[0] = code;
-                }
-                this.parsedData.push(byteArray);
-            }
-            this.parsedData = Array.prototype.concat.apply([], this.parsedData);
-        }
-        QR8bitByte.prototype = {
-            getLength: function () { return this.parsedData.length; },
-            write: function (buffer) {
-                for (var i = 0, l = this.parsedData.length; i < l; i++) {
-                    buffer.put(this.parsedData[i], 8);
-                }
-            }
-        };
-
-        function QRCodeModel(typeNumber, errorCorrectLevel) {
-            this.typeNumber = typeNumber;
-            this.errorCorrectLevel = errorCorrectLevel;
-            this.modules = null;
-            this.moduleCount = 0;
-            this.dataCache = null;
-            this.dataList = [];
-        }
-        QRCodeModel.prototype = {
-            addData: function (data) {
-                var newData = new QR8bitByte(data);
-                this.dataList.push(newData);
-                this.dataCache = null;
-            },
-            isDark: function (row, col) {
-                if (row < 0 || this.moduleCount <= row || col < 0 || this.moduleCount <= col) {
-                    throw new Error(row + "," + col);
-                }
-                return this.modules[row][col];
-            },
-            getModuleCount: function () { return this.moduleCount; },
-            make: function () {
-                if (this.typeNumber < 1) {
-                    var typeNumber = 1;
-                    for (typeNumber = 1; typeNumber < 40; typeNumber++) {
-                        var rsBlocks = QRRSBlock.getRSBlocks(typeNumber, this.errorCorrectLevel);
-                        var buffer = new QRBitBuffer();
-                        var totalDataCount = 0;
-                        for (var i = 0; i < rsBlocks.length; i++) totalDataCount += rsBlocks[i].dataCount;
-                        for (var i = 0; i < this.dataList.length; i++) {
-                            var data = this.dataList[i];
-                            buffer.put(data.mode, 4);
-                            buffer.put(data.getLength(), QRCodeUtil.getLengthInBits(data.mode, typeNumber));
-                            data.write(buffer);
-                        }
-                        if (buffer.getLengthInBits() <= totalDataCount * 8) break;
-                    }
-                    this.typeNumber = typeNumber;
-                }
-                this.makeImpl(false, this.getBestMaskPattern());
-            },
-            makeImpl: function (test, maskPattern) {
-                this.moduleCount = this.typeNumber * 4 + 17;
-                this.modules = new Array(this.moduleCount);
-                for (var row = 0; row < this.moduleCount; row++) {
-                    this.modules[row] = new Array(this.moduleCount);
-                    for (var col = 0; col < this.moduleCount; col++) this.modules[row][col] = null;
-                }
-                this.setupPositionProbePattern(0, 0);
-                this.setupPositionProbePattern(this.moduleCount - 7, 0);
-                this.setupPositionProbePattern(0, this.moduleCount - 7);
-                this.setupPositionAdjustPattern();
-                this.setupTimingPattern();
-                this.setupTypeInfo(test, maskPattern);
-                if (this.typeNumber >= 7) this.setupTypeNumber(test);
-                if (this.dataCache === null) {
-                    this.dataCache = QRCodeModel.createData(this.typeNumber, this.errorCorrectLevel, this.dataList);
-                }
-                this.mapData(this.dataCache, maskPattern);
-            },
-            setupPositionProbePattern: function (row, col) {
-                for (var r = -1; r <= 7; r++) {
-                    if (row + r <= -1 || this.moduleCount <= row + r) continue;
-                    for (var c = -1; c <= 7; c++) {
-                        if (col + c <= -1 || this.moduleCount <= col + c) continue;
-                        if ((0 <= r && r <= 6 && (c === 0 || c === 6)) || (0 <= c && c <= 6 && (r === 0 || r === 6)) || (2 <= r && r <= 4 && 2 <= c && c <= 4)) {
-                            this.modules[row + r][col + c] = true;
-                        } else {
-                            this.modules[row + r][col + c] = false;
-                        }
-                    }
-                }
-            },
-            getBestMaskPattern: function () {
-                var minLostPoint = 0;
-                var pattern = 0;
-                for (var i = 0; i < 8; i++) {
-                    this.makeImpl(true, i);
-                    var lostPoint = QRCodeUtil.getLostPoint(this);
-                    if (i === 0 || minLostPoint > lostPoint) {
-                        minLostPoint = lostPoint;
-                        pattern = i;
-                    }
-                }
-                return pattern;
-            },
-            setupTimingPattern: function () {
-                for (var r = 8; r < this.moduleCount - 8; r++) {
-                    if (this.modules[r][6] !== null) continue;
-                    this.modules[r][6] = (r % 2 === 0);
-                }
-                for (var c = 8; c < this.moduleCount - 8; c++) {
-                    if (this.modules[6][c] !== null) continue;
-                    this.modules[6][c] = (c % 2 === 0);
-                }
-            },
-            setupPositionAdjustPattern: function () {
-                var pos = QRCodeUtil.getPatternPosition(this.typeNumber);
-                for (var i = 0; i < pos.length; i++) {
-                    for (var j = 0; j < pos.length; j++) {
-                        var row = pos[i];
-                        var col = pos[j];
-                        if (this.modules[row][col] !== null) continue;
-                        for (var r = -2; r <= 2; r++) {
-                            for (var c = -2; c <= 2; c++) {
-                                if (r === -2 || r === 2 || c === -2 || c === 2 || (r === 0 && c === 0)) {
-                                    this.modules[row + r][col + c] = true;
-                                } else {
-                                    this.modules[row + r][col + c] = false;
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            setupTypeNumber: function (test) {
-                var bits = QRCodeUtil.getBCHTypeNumber(this.typeNumber);
-                for (var i = 0; i < 18; i++) {
-                    var mod = (!test && ((bits >> i) & 1) === 1);
-                    this.modules[Math.floor(i / 3)][i % 3 + this.moduleCount - 8 - 3] = mod;
-                }
-                for (var i = 0; i < 18; i++) {
-                    var mod = (!test && ((bits >> i) & 1) === 1);
-                    this.modules[i % 3 + this.moduleCount - 8 - 3][Math.floor(i / 3)] = mod;
-                }
-            },
-            setupTypeInfo: function (test, maskPattern) {
-                var data = (this.errorCorrectLevel << 3) | maskPattern;
-                var bits = QRCodeUtil.getBCHTypeInfo(data);
-                for (var i = 0; i < 15; i++) {
-                    var mod = (!test && ((bits >> i) & 1) === 1);
-                    if (i < 6) {
-                        this.modules[i][8] = mod;
-                    } else if (i < 8) {
-                        this.modules[i + 1][8] = mod;
-                    } else {
-                        this.modules[this.moduleCount - 15 + i][8] = mod;
-                    }
-                }
-                for (var i = 0; i < 15; i++) {
-                    var mod = (!test && ((bits >> i) & 1) === 1);
-                    if (i < 8) {
-                        this.modules[8][this.moduleCount - i - 1] = mod;
-                    } else if (i < 9) {
-                        this.modules[8][15 - i - 1 + 1] = mod;
-                    } else {
-                        this.modules[8][15 - i - 1] = mod;
-                    }
-                }
-                this.modules[this.moduleCount - 8][8] = (!test);
-            },
-            mapData: function (data, maskPattern) {
-                var inc = -1;
-                var row = this.moduleCount - 1;
-                var bitIndex = 7;
-                var byteIndex = 0;
-                var maskFunc = QRCodeUtil.getMaskFunction(maskPattern);
-                for (var col = this.moduleCount - 1; col > 0; col -= 2) {
-                    if (col === 6) col--;
-                    while (true) {
-                        for (var c = 0; c < 2; c++) {
-                            if (this.modules[row][col - c] === null) {
-                                var dark = false;
-                                if (byteIndex < data.length) {
-                                    dark = (((data[byteIndex] >>> bitIndex) & 1) === 1);
-                                }
-                                var mask = maskFunc(row, col - c);
-                                if (mask) dark = !dark;
-                                this.modules[row][col - c] = dark;
-                                bitIndex--;
-                                if (bitIndex === -1) {
-                                    byteIndex++;
-                                    bitIndex = 7;
-                                }
-                            }
-                        }
-                        row += inc;
-                        if (row < 0 || this.moduleCount <= row) {
-                            row -= inc;
-                            inc = -inc;
-                            break;
-                        }
-                    }
-                }
-            }
-        };
-
-        QRCodeModel.createData = function (typeNumber, errorCorrectLevel, dataList) {
-            var rsBlocks = QRRSBlock.getRSBlocks(typeNumber, errorCorrectLevel);
-            var buffer = new QRBitBuffer();
-            for (var i = 0; i < dataList.length; i++) {
-                var data = dataList[i];
-                buffer.put(data.mode, 4);
-                buffer.put(data.getLength(), QRCodeUtil.getLengthInBits(data.mode, typeNumber));
-                data.write(buffer);
-            }
-            var totalDataCount = 0;
-            for (var i = 0; i < rsBlocks.length; i++) totalDataCount += rsBlocks[i].dataCount;
-            if (buffer.getLengthInBits() > totalDataCount * 8) {
-                throw new Error("code length overflow. (" + buffer.getLengthInBits() + ">" + totalDataCount * 8 + ")");
-            }
-            if (buffer.getLengthInBits() + 4 <= totalDataCount * 8) buffer.put(0, 4);
-            while (buffer.getLengthInBits() % 8 !== 0) buffer.putBit(false);
-            while (true) {
-                if (buffer.getLengthInBits() >= totalDataCount * 8) break;
-                buffer.put(0xEC, 8);
-                if (buffer.getLengthInBits() >= totalDataCount * 8) break;
-                buffer.put(0x11, 8);
-            }
-            return QRCodeModel.createBytes(buffer, rsBlocks);
-        };
-
-        QRCodeModel.createBytes = function (buffer, rsBlocks) {
-            var offset = 0;
-            var maxDcCount = 0;
-            var maxEcCount = 0;
-            var dcdata = new Array(rsBlocks.length);
-            var ecdata = new Array(rsBlocks.length);
-            for (var r = 0; r < rsBlocks.length; r++) {
-                var dcCount = rsBlocks[r].dataCount;
-                var ecCount = rsBlocks[r].totalCount - dcCount;
-                maxDcCount = Math.max(maxDcCount, dcCount);
-                maxEcCount = Math.max(maxEcCount, ecCount);
-                dcdata[r] = new Array(dcCount);
-                for (var i = 0; i < dcdata[r].length; i++) dcdata[r][i] = 0xFF & buffer.buffer[i + offset];
-                offset += dcCount;
-                var rsPoly = QRCodeUtil.getErrorCorrectPolynomial(ecCount);
-                var rawPoly = new QRPolynomial(dcdata[r], rsPoly.getLength() - 1);
-                var modPoly = rawPoly.mod(rsPoly);
-                ecdata[r] = new Array(rsPoly.getLength() - 1);
-                for (var i = 0; i < ecdata[r].length; i++) {
-                    var modIndex = i + modPoly.getLength() - ecdata[r].length;
-                    ecdata[r][i] = (modIndex >= 0) ? modPoly.get(modIndex) : 0;
-                }
-            }
-            var totalCodeCount = 0;
-            for (var i = 0; i < rsBlocks.length; i++) totalCodeCount += rsBlocks[i].totalCount;
-            var data = new Array(totalCodeCount);
-            var index = 0;
-            for (var i = 0; i < maxDcCount; i++) {
-                for (var r = 0; r < rsBlocks.length; r++) {
-                    if (i < dcdata[r].length) data[index++] = dcdata[r][i];
-                }
-            }
-            for (var i = 0; i < maxEcCount; i++) {
-                for (var r = 0; r < rsBlocks.length; r++) {
-                    if (i < ecdata[r].length) data[index++] = ecdata[r][i];
-                }
-            }
-            return data;
-        };
-
-        var QRCodeUtil = {
-            PATTERN_POSITION_TABLE: [
-                [], [6, 18], [6, 22], [6, 26], [6, 30], [6, 34],
-                [6, 22, 38], [6, 24, 42], [6, 26, 46], [6, 28, 50], [6, 30, 54],
-                [6, 32, 58], [6, 34, 62], [6, 26, 46, 66], [6, 26, 48, 70],
-                [6, 26, 50, 74], [6, 30, 54, 78], [6, 30, 56, 82], [6, 30, 58, 86],
-                [6, 34, 62, 90], [6, 28, 50, 72, 94], [6, 26, 50, 74, 98],
-                [6, 30, 54, 78, 102], [6, 28, 54, 80, 106], [6, 32, 58, 84, 110],
-                [6, 30, 58, 86, 114], [6, 34, 62, 90, 118], [6, 26, 50, 74, 98, 122],
-                [6, 30, 54, 78, 102, 126], [6, 26, 52, 78, 104, 130], [6, 30, 56, 82, 108, 134],
-                [6, 34, 60, 86, 112, 138], [6, 30, 58, 86, 114, 142], [6, 34, 62, 90, 118, 146],
-                [6, 30, 54, 78, 102, 126, 150], [6, 24, 50, 76, 102, 128, 154],
-                [6, 28, 54, 80, 106, 132, 158], [6, 32, 58, 84, 110, 136, 162],
-                [6, 26, 54, 82, 110, 138, 166], [6, 30, 58, 86, 114, 142, 170]
-            ],
-            G15: (1 << 10) | (1 << 8) | (1 << 5) | (1 << 4) | (1 << 2) | (1 << 1) | (1 << 0),
-            G18: (1 << 12) | (1 << 11) | (1 << 10) | (1 << 9) | (1 << 8) | (1 << 5) | (1 << 2) | (1 << 0),
-            G15_MASK: (1 << 14) | (1 << 12) | (1 << 10) | (1 << 4) | (1 << 1),
-            getBCHTypeInfo: function (data) {
-                var d = data << 10;
-                while (QRCodeUtil.getBCHDigit(d) - QRCodeUtil.getBCHDigit(QRCodeUtil.G15) >= 0) {
-                    d ^= (QRCodeUtil.G15 << (QRCodeUtil.getBCHDigit(d) - QRCodeUtil.getBCHDigit(QRCodeUtil.G15)));
-                }
-                return ((data << 10) | d) ^ QRCodeUtil.G15_MASK;
-            },
-            getBCHTypeNumber: function (data) {
-                var d = data << 12;
-                while (QRCodeUtil.getBCHDigit(d) - QRCodeUtil.getBCHDigit(QRCodeUtil.G18) >= 0) {
-                    d ^= (QRCodeUtil.G18 << (QRCodeUtil.getBCHDigit(d) - QRCodeUtil.getBCHDigit(QRCodeUtil.G18)));
-                }
-                return (data << 12) | d;
-            },
-            getBCHDigit: function (data) {
-                var digit = 0;
-                while (data !== 0) {
-                    digit++;
-                    data >>>= 1;
-                }
-                return digit;
-            },
-            getPatternPosition: function (typeNumber) {
-                return QRCodeUtil.PATTERN_POSITION_TABLE[typeNumber - 1];
-            },
-            getMaskFunction: function (maskPattern) {
-                switch (maskPattern) {
-                    case QRMaskPattern.PATTERN000: return function (i, j) { return (i + j) % 2 === 0; };
-                    case QRMaskPattern.PATTERN001: return function (i, j) { return i % 2 === 0; };
-                    case QRMaskPattern.PATTERN010: return function (i, j) { return j % 3 === 0; };
-                    case QRMaskPattern.PATTERN011: return function (i, j) { return (i + j) % 3 === 0; };
-                    case QRMaskPattern.PATTERN100: return function (i, j) { return (Math.floor(i / 2) + Math.floor(j / 3)) % 2 === 0; };
-                    case QRMaskPattern.PATTERN101: return function (i, j) { return (i * j) % 2 + (i * j) % 3 === 0; };
-                    case QRMaskPattern.PATTERN110: return function (i, j) { return ((i * j) % 2 + (i * j) % 3) % 2 === 0; };
-                    case QRMaskPattern.PATTERN111: return function (i, j) { return ((i * j) % 3 + (i + j) % 2) % 2 === 0; };
-                    default: throw new Error("bad maskPattern:" + maskPattern);
-                }
-            },
-            getErrorCorrectPolynomial: function (errorCorrectLength) {
-                var a = new QRPolynomial([1], 0);
-                for (var i = 0; i < errorCorrectLength; i++) {
-                    a = a.multiply(new QRPolynomial([1, QRMath.gexp(i)], 0));
-                }
-                return a;
-            },
-            getLengthInBits: function (mode, type) {
-                if (1 <= type && type < 10) {
-                    switch (mode) {
-                        case QRMode.MODE_NUMBER: return 10;
-                        case QRMode.MODE_ALPHA_NUM: return 9;
-                        case QRMode.MODE_8BIT_BYTE: return 8;
-                        case QRMode.MODE_KANJI: return 8;
-                        default: throw new Error("mode:" + mode);
-                    }
-                } else if (type < 27) {
-                    switch (mode) {
-                        case QRMode.MODE_NUMBER: return 12;
-                        case QRMode.MODE_ALPHA_NUM: return 11;
-                        case QRMode.MODE_8BIT_BYTE: return 16;
-                        case QRMode.MODE_KANJI: return 10;
-                        default: throw new Error("mode:" + mode);
-                    }
-                } else if (type < 41) {
-                    switch (mode) {
-                        case QRMode.MODE_NUMBER: return 14;
-                        case QRMode.MODE_ALPHA_NUM: return 13;
-                        case QRMode.MODE_8BIT_BYTE: return 16;
-                        case QRMode.MODE_KANJI: return 12;
-                        default: throw new Error("mode:" + mode);
-                    }
-                } else {
-                    throw new Error("type:" + type);
-                }
-            },
-            getLostPoint: function (qrCode) {
-                var moduleCount = qrCode.getModuleCount();
-                var lostPoint = 0;
-                // 等级评估函数
-                for (var row = 0; row < moduleCount; row++) {
-                    for (var col = 0; col < moduleCount; col++) {
-                        var sameCount = 0;
-                        var dark = qrCode.isDark(row, col);
-                        for (var r = -1; r <= 1; r++) {
-                            if (row + r < 0 || moduleCount <= row + r) continue;
-                            for (var c = -1; c <= 1; c++) {
-                                if (col + c < 0 || moduleCount <= col + c || (r === 0 && c === 0)) continue;
-                                if (dark === qrCode.isDark(row + r, col + c)) sameCount++;
-                            }
-                        }
-                        if (sameCount > 5) lostPoint += (3 + sameCount - 5);
-                    }
-                }
-                return lostPoint;
-            }
-        };
-
-        /**
-         * @brief 纯离线高阶导出类：生成标准纯矢量 SVG 二维码
-         * @param {string} text 需要编码的 URL 或文本
-         * @param {Object} options 配置选项 { margin: 4, size: 220, level: 'M' }
-         * @return {string} 完整的标准 SVG 标签字符串
-         */
-        function createQrSvg(text, options) {
-            options = options || {};
-            var margin = typeof options.margin === 'number' ? options.margin : 4; // ISO标准静区
-            var size = options.size || 220;
-            var level = QRErrorCorrectLevel[options.level || 'M'];
-
-            var qr = new QRCodeModel(0, level);
-            qr.addData(text);
-            qr.make();
-
-            var count = qr.getModuleCount();
-            var totalModules = count + margin * 2;
-            var rects = [];
-
-            for (var r = 0; r < count; r++) {
-                for (var c = 0; c < count; c++) {
-                    if (qr.isDark(r, c)) {
-                        rects.push('<rect x="' + (c + margin) + '" y="' + (r + margin) + '" width="1" height="1" fill="#000000"/>');
-                    }
-                }
-            }
-
-            return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + totalModules + ' ' + totalModules + '" width="' + size + '" height="' + size + '" shape-rendering="crispEdges" style="display:block;margin:0 auto;background:#ffffff;">' +
-                '<rect width="' + totalModules + '" height="' + totalModules + '" fill="#ffffff"/>' +
-                rects.join('') +
-                '</svg>';
-        }
-
-        // 挂载到全局
-        global.LanQRCode = {
-            createSvg: createQrSvg,
-            QRCodeModel: QRCodeModel,
-            QRErrorCorrectLevel: QRErrorCorrectLevel
-        };
-    })(typeof window !== 'undefined' ? window : this);
-
-
+    // 二维码引擎统一由独立脚本 qrcode.min.js 提供 (window.LanQRCode)
 
     // ==========================================================================
     // 1. 全局状态 (App State)
     // ==========================================================================
+    const CLIPBOARD_FILE = '.lan-clipboard.json';
+
     const state = {
-        currentPath: '/',
+        currentPath: '/',   // 统一存储规范化未编码逻辑路径 (如 /中文#1/子目录)
         uriPrefix: '/',
         allowUpload: true,
         allowDelete: true,
         allowSearch: true,
         allowArchive: true,
-        items: [],          // 当前目录全部原始项目
-        filteredItems: [],  // 搜索和排序后的项目
+        items: [],          // 当前目录或全局搜索返回的原始项目（已过滤内部状态文件）
+        filteredItems: [],  // 过滤和排序后的项目
         selectedPaths: new Set(),
         lastSelectedIndex: -1,
+        searchMode: 'current', // 'current' | 'global'
+        searchQuery: '',
         viewMode: localStorage.getItem('lan_view_mode') || 'list',
         sortBy: localStorage.getItem('lan_sort_by') || 'name-asc',
         theme: localStorage.getItem('lan_theme') || 'light'
@@ -638,10 +68,102 @@
 
     function normalizePath(path) {
         if (!path) return '/';
-        let p = path.replace(/\/+/g, '/');
+        let p = String(path).replace(/\\/g, '/').replace(/\/+/g, '/');
         if (!p.startsWith('/')) p = '/' + p;
         if (p.length > 1 && p.endsWith('/')) p = p.slice(0, -1);
         return p;
+    }
+
+    function decodePathname(pathname) {
+        if (!pathname) return '/';
+        const parts = String(pathname).split('/').filter(Boolean).map(seg => {
+            try {
+                return decodeURIComponent(seg);
+            } catch (_) {
+                return seg;
+            }
+        });
+        return parts.length ? '/' + parts.join('/') : '/';
+    }
+
+    function joinLogicalPath(basePath, relativeName) {
+        const cleanBase = normalizePath(basePath);
+        const cleanRel = String(relativeName || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+        if (!cleanRel) return cleanBase;
+        return cleanBase === '/' ? '/' + cleanRel : cleanBase + '/' + cleanRel;
+    }
+
+    function encodePathSegments(logicalPath) {
+        const clean = normalizePath(logicalPath);
+        if (clean === '/') return '';
+        return '/' + clean.slice(1).split('/').filter(Boolean).map(seg => encodeURIComponent(seg)).join('/');
+    }
+
+    function buildItemUrl(name) {
+        return encodePathSegments(joinLogicalPath(state.currentPath, name)) || '/';
+    }
+
+    function buildDirJsonUrl(logicalPath, searchQuery = '') {
+        const base = encodePathSegments(logicalPath);
+        const q = String(searchQuery || '').trim();
+        if (q) {
+            return `${base}/?q=${encodeURIComponent(q)}&json&_t=${Date.now()}`;
+        }
+        return `${base}/?json&_t=${Date.now()}`;
+    }
+
+    function splitRelativeDir(name) {
+        const clean = String(name || '').replace(/\\/g, '/');
+        const idx = clean.lastIndexOf('/');
+        if (idx === -1) return { dir: '', base: clean };
+        return { dir: clean.slice(0, idx), base: clean.slice(idx + 1) };
+    }
+
+    function isHiddenSystemFile(item, dirPath = state.currentPath) {
+        if (!item || !item.name) return false;
+        const cleanName = String(item.name).replace(/\\/g, '/');
+        if (cleanName === CLIPBOARD_FILE && normalizePath(dirPath) === '/') return true;
+        return false;
+    }
+
+    function copyTextToClipboard(text) {
+        const value = String(text || '');
+        const fallback = () => new Promise((resolve, reject) => {
+            try {
+                const ta = document.createElement('textarea');
+                ta.value = value;
+                ta.style.position = 'fixed';
+                ta.style.top = '-9999px';
+                ta.style.opacity = '0';
+                document.body.appendChild(ta);
+                ta.focus();
+                ta.select();
+                const ok = document.execCommand('copy');
+                document.body.removeChild(ta);
+                if (ok) resolve(); else reject(new Error('execCommand copy failed'));
+            } catch (err) {
+                reject(err);
+            }
+        });
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            return navigator.clipboard.writeText(value).catch(fallback);
+        }
+        return fallback();
+    }
+
+    function extractSafeUrls(text) {
+        const matches = String(text || '').match(/https?:\/\/[^\s<>"'，。；！？）\]]+/gi) || [];
+        const unique = [];
+        for (const raw of matches) {
+            try {
+                const parsed = new URL(raw);
+                if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+                    if (!unique.includes(parsed.href)) unique.push(parsed.href);
+                }
+            } catch (_) { }
+            if (unique.length >= 3) break;
+        }
+        return unique;
     }
 
     function getFileExtension(filename) {
@@ -655,11 +177,11 @@
         }
         const ext = getFileExtension(item.name);
         const imgExts = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'bmp', 'ico'];
-        const videoExts = ['mp4', 'webm', 'ogg', 'mov', 'mkv', 'avi'];
-        const audioExts = ['mp3', 'wav', 'flac', 'aac', 'm4a'];
+        const videoExts = ['mp4', 'webm', 'ogg', 'mov', 'mkv', 'avi', 'm4v'];
+        const audioExts = ['mp3', 'wav', 'flac', 'aac', 'm4a', 'opus'];
         const archiveExts = ['zip', 'rar', '7z', 'tar', 'gz'];
-        const codeExts = ['js', 'html', 'css', 'json', 'py', 'c', 'h', 'cpp', 'rs', 'bat', 'sh'];
-        const docExts = ['pdf', 'doc', 'docx', 'txt', 'md'];
+        const codeExts = ['js', 'ts', 'jsx', 'tsx', 'html', 'css', 'json', 'py', 'c', 'h', 'cpp', 'rs', 'go', 'java', 'bat', 'ps1', 'sh'];
+        const docExts = ['pdf', 'doc', 'docx', 'txt', 'md', 'csv'];
 
         if (imgExts.includes(ext)) return '🖼️';
         if (videoExts.includes(ext)) return '🎬';
@@ -673,13 +195,18 @@
     function isImageFile(filename) {
         return ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'bmp', 'ico'].includes(getFileExtension(filename));
     }
-    function isMediaFile(filename) {
-        const ext = getFileExtension(filename);
-        return ['mp4', 'webm', 'ogg', 'mov', 'mp3', 'wav', 'flac'].includes(ext);
+    function isVideoFile(filename) {
+        return ['mp4', 'webm', 'ogg', 'mov', 'm4v'].includes(getFileExtension(filename));
+    }
+    function isAudioFile(filename) {
+        return ['mp3', 'wav', 'flac', 'm4a', 'aac', 'opus'].includes(getFileExtension(filename));
+    }
+    function isPdfFile(filename) {
+        return getFileExtension(filename) === 'pdf';
     }
     function isTextFile(filename) {
         const ext = getFileExtension(filename);
-        return ['txt', 'md', 'json', 'js', 'css', 'html', 'py', 'c', 'h', 'cpp', 'rs', 'sh', 'bat', 'log', 'yml', 'yaml'].includes(ext);
+        return ['txt', 'md', 'json', 'js', 'ts', 'jsx', 'tsx', 'css', 'html', 'xml', 'csv', 'py', 'c', 'h', 'cpp', 'rs', 'go', 'java', 'sh', 'bat', 'ps1', 'log', 'yml', 'yaml', 'ini', 'conf', 'toml', 'sql'].includes(ext);
     }
 
     // ==========================================================================
@@ -910,17 +437,19 @@
         getBaseUrl() {
             if (this._baseUrl !== undefined) return this._baseUrl;
             const isLoopback = window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost';
-            if (window.location.port === '5050') {
-                this._baseUrl = '';
-                return this._baseUrl;
-            }
-            if (!isLoopback) {
-                this._baseUrl = null;
+            if (!isLoopback || !state.serverInfo || !state.serverInfo.helper_port || !state.serverInfo.local_token) {
                 return null;
             }
-            const helperPort = (state.serverInfo && state.serverInfo.helper_port) ? state.serverInfo.helper_port : 5050;
-            this._baseUrl = 'http://127.0.0.1:' + helperPort;
+            this._baseUrl = 'http://127.0.0.1:' + state.serverInfo.helper_port;
             return this._baseUrl;
+        },
+        getHeaders(isJson = false) {
+            const headers = {};
+            if (state.serverInfo && state.serverInfo.local_token) {
+                headers['X-Lan-Token'] = state.serverInfo.local_token;
+            }
+            if (isJson) headers['Content-Type'] = 'application/json';
+            return headers;
         },
         getUrl(path) {
             const base = this.getBaseUrl();
@@ -928,16 +457,18 @@
         },
         async init() {
             try {
+                const isLoopback = window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost';
+                if (!isLoopback) return;
                 if (!state.serverInfo) {
                     try {
-                        const assetsUrl = getAssetsBaseUrl();
-                        const resp = await fetch(assetsUrl + 'server-info.json?t=' + Date.now());
+                        const assetsUrl = getAssetsBaseUrlGlobal();
+                        const resp = await fetch(assetsUrl + 'server-info.json?t=' + Date.now(), { cache: 'no-store' });
                         if (resp.ok) state.serverInfo = await resp.json();
                     } catch (_) { }
                 }
                 const url = this.getUrl('/__local/info');
                 if (!url) return;
-                const response = await fetch(url);
+                const response = await fetch(url, { headers: this.getHeaders(false) });
                 if (!response.ok || !(await response.json()).local) return;
                 this.enabled = true;
                 this.poll();
@@ -952,7 +483,7 @@
                 if (!url) return { ok: false };
                 const response = await fetch(url, {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: this.getHeaders(true),
                     body: JSON.stringify({ directory: targetDir || state.currentPath || '/' })
                 });
                 if (!response.ok) return { ok: false };
@@ -972,7 +503,7 @@
                 if (!url) return { ok: false };
                 const response = await fetch(url, {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: this.getHeaders(true),
                     body: JSON.stringify({ directory: targetDir || state.currentPath || '/' })
                 });
                 if (!response.ok) return { ok: false };
@@ -992,7 +523,7 @@
                 if (!url) return { ok: false };
                 const response = await fetch(url, {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: this.getHeaders(true),
                     body: JSON.stringify({ directory: targetDir || state.currentPath || '/' })
                 });
                 if (!response.ok) return { ok: false };
@@ -1010,7 +541,7 @@
             try {
                 const url = this.getUrl('/__local/tasks');
                 if (!url) return;
-                const response = await fetch(url);
+                const response = await fetch(url, { headers: this.getHeaders(false) });
                 if (!response.ok) return;
                 const data = await response.json();
                 let changed = false;
@@ -1037,7 +568,7 @@
                                         if (cancelUrl) {
                                             await fetch(cancelUrl, {
                                                 method: 'POST',
-                                                headers: { 'Content-Type': 'application/json' },
+                                                headers: LocalCopy.getHeaders(true),
                                                 body: JSON.stringify({ id: task.id })
                                             });
                                         }
@@ -1106,9 +637,9 @@
 
         setTargetName(relativePath) {
             this.filename = relativePath;
-            this.targetKey = (this.targetDir + '/' + relativePath).toLowerCase();
-            const encodedSegments = relativePath.split('/').map(seg => encodeURIComponent(seg)).join('/');
-            this.targetUrl = (this.targetDir === '/' ? '' : this.targetDir) + '/' + encodedSegments;
+            const fullLogical = joinLogicalPath(this.targetDir, relativePath);
+            this.targetKey = fullLogical.toLowerCase();
+            this.targetUrl = encodePathSegments(fullLogical);
         }
 
         renameWithSuffix(suffixNumber = 1) {
@@ -1154,17 +685,20 @@
 
                 if (xhr.status >= 200 && xhr.status < 300 && Number.isSafeInteger(length) && length >= 0) {
                     // 服务端已存在同名文件
-                    if (length < this.totalBytes) {
-                        // 未传完，支持断点续传
-                        this.serverOffset = this.uploadedBytes = length;
+                    if (length === 0 && this.totalBytes > 0) {
+                        this.serverOffset = this.uploadedBytes = 0;
                         this.executeTransfer(generation);
                         return;
+                    } else if (length > 0 && length < this.totalBytes) {
+                        // 必须先校验已落盘前缀与当前文件一致，防止旧版同名小文件被错误拼接损坏
+                        await this.verifyResumePrefix(length, generation);
+                        return;
                     } else if (length === this.totalBytes) {
-                        // 大小完全相等！进行 SHA-256 智能查重比对
+                        // 大小完全相等！进行 SHA-256 / 切片智能查重比对
                         await this.verifyDuplicate(generation);
                         return;
                     } else {
-                        // 服务端同名文件比当前文件还大，说明是同名不同内容文件，自动改名续传
+                        // 服务端同名文件比当前文件还大，说明是同名不同内容文件，自动改名上传
                         this.autoRenameAndRetry(generation);
                         return;
                     }
@@ -1178,6 +712,106 @@
             TransferManager.onTaskUpdated();
         }
 
+        async fetchServerRange(start, end, signal) {
+            const resp = await fetch(this.targetUrl, {
+                headers: { 'Range': `bytes=${start}-${end}` },
+                cache: 'no-store',
+                signal
+            });
+            const needed = end - start + 1;
+            if (resp.status === 206) {
+                const buf = await resp.arrayBuffer();
+                return buf.byteLength === needed ? buf : buf.slice(0, needed);
+            } else if (resp.status === 200) {
+                const reader = resp.body.getReader();
+                const chunks = [];
+                let received = 0;
+                while (received < needed) {
+                    const { done, value } = await reader.read();
+                    if (done || !value) break;
+                    chunks.push(value);
+                    received += value.length;
+                }
+                reader.cancel().catch(() => { });
+                const merged = new Uint8Array(received);
+                let pos = 0;
+                for (const c of chunks) { merged.set(c, pos); pos += c.length; }
+                return merged.subarray(0, needed).buffer;
+            }
+            throw new Error(`Range fetch failed: HTTP ${resp.status}`);
+        }
+
+        areBuffersEqual(bufA, bufB) {
+            if (bufA.byteLength !== bufB.byteLength) return false;
+            const a = new Uint8Array(bufA);
+            const b = new Uint8Array(bufB);
+            for (let i = 0; i < a.length; i++) {
+                if (a[i] !== b[i]) return false;
+            }
+            return true;
+        }
+
+        async verifyResumePrefix(existingLen, generation) {
+            if (!this.isCurrent(generation)) return;
+            this.status = 'verifying';
+            this.speed = this.eta = 0;
+            this.readBytes = 0;
+            TransferManager.onTaskUpdated();
+
+            try {
+                const controller = this.hashAbortController = new AbortController();
+                const signal = controller.signal;
+                const sliceBytes = Math.min(65536, existingLen);
+
+                const checkSlice = async (start, len) => {
+                    const end = start + len - 1;
+                    const [localBuf, serverBuf] = await Promise.all([
+                        this.file.slice(start, start + len).arrayBuffer(),
+                        this.fetchServerRange(start, end, signal)
+                    ]);
+                    return this.areBuffersEqual(localBuf, serverBuf);
+                };
+
+                // 1. 校验首部 64 KiB
+                if (!await checkSlice(0, sliceBytes)) {
+                    if (!this.isCurrent(generation)) return;
+                    this.autoRenameAndRetry(generation);
+                    return;
+                }
+
+                // 2. 校验已有文件尾部 64 KiB
+                if (existingLen > sliceBytes) {
+                    const tailStart = existingLen - sliceBytes;
+                    if (!await checkSlice(tailStart, sliceBytes)) {
+                        if (!this.isCurrent(generation)) return;
+                        this.autoRenameAndRetry(generation);
+                        return;
+                    }
+                }
+
+                // 3. 若已有断点大于 32 MiB，额外抽检中点 64 KiB
+                if (existingLen > 32 * 1024 * 1024) {
+                    const midStart = Math.floor(existingLen / 2);
+                    const midLen = Math.min(65536, existingLen - midStart);
+                    if (!await checkSlice(midStart, midLen)) {
+                        if (!this.isCurrent(generation)) return;
+                        this.autoRenameAndRetry(generation);
+                        return;
+                    }
+                }
+
+                if (!this.isCurrent(generation)) return;
+                this.hashAbortController = null;
+                this.status = 'running';
+                this.serverOffset = this.uploadedBytes = existingLen;
+                this.executeTransfer(generation);
+            } catch (err) {
+                if (!this.isCurrent(generation) || (err && err.name === 'AbortError')) return;
+                // 校验失败时宁可重命名全新上传，绝不冒损坏已有文件的风险
+                this.autoRenameAndRetry(generation);
+            }
+        }
+
         async verifyDuplicate(generation) {
             if (!this.isCurrent(generation)) return;
             this.status = 'verifying';
@@ -1189,23 +823,19 @@
                 const controller = this.hashAbortController = new AbortController();
                 const signal = controller.signal;
 
-                // 核心：三级漏斗极速指纹比对 (10ms 判定不同改名，0.05s 秒传相同)
+                // 核心：三级漏斗极速指纹比对（HTTP 下自动启用 Worker 增量 SHA-256 精确查重）
                 const isIdentical = await this.probeFastFingerprint(signal);
                 if (!this.isCurrent(generation)) return;
 
                 if (isIdentical) {
-                    // 内容完全相同！直接秒传完成，绝对不重命名，绝不重新上传！
                     this.uploadedBytes = this.totalBytes;
                     this.complete(generation, true);
                 } else {
-                    // 确实不同，自动改名上传
                     this.autoRenameAndRetry(generation);
                 }
             } catch (err) {
-                if (this.isCurrent(generation)) {
-                    // 异常防御兜底
-                    this.autoRenameAndRetry(generation);
-                }
+                if (!this.isCurrent(generation) || (err && err.name === 'AbortError')) return;
+                this.autoRenameAndRetry(generation);
             }
         }
 
@@ -1213,92 +843,61 @@
             const size = this.totalBytes;
             if (size === 0) return true;
 
-            const fetchServerRange = async (start, end) => {
-                const resp = await fetch(this.targetUrl, {
-                    headers: { 'Range': `bytes=${start}-${end}` },
-                    cache: 'no-store',
-                    signal
-                });
-                const needed = end - start + 1;
-                if (resp.status === 206) {
-                    const buf = await resp.arrayBuffer();
-                    return buf.byteLength === needed ? buf : buf.slice(0, needed);
-                } else if (resp.status === 200) {
-                    // 降级保护：如果代理未返回 206 而是返回了 200，流式仅读取前 needed 字节，绝不读取整文件！
-                    const reader = resp.body.getReader();
-                    const chunks = [];
-                    let received = 0;
-                    while (received < needed) {
-                        const { done, value } = await reader.read();
-                        if (done || !value) break;
-                        chunks.push(value);
-                        received += value.length;
-                    }
-                    reader.cancel().catch(() => { });
-                    const merged = new Uint8Array(received);
-                    let pos = 0;
-                    for (const c of chunks) { merged.set(c, pos); pos += c.length; }
-                    return merged.subarray(0, needed).buffer;
-                }
-                throw new Error(`Range fetch failed: HTTP ${resp.status}`);
-            };
-
-            const areBuffersEqual = (bufA, bufB) => {
-                if (bufA.byteLength !== bufB.byteLength) return false;
-                const a = new Uint8Array(bufA);
-                const b = new Uint8Array(bufB);
-                for (let i = 0; i < a.length; i++) {
-                    if (a[i] !== b[i]) return false;
-                }
-                return true;
-            };
-
             const sliceBytes = Math.min(65536, size);
 
             // 第一级：首尾微切片比对 (64KB + 64KB) —— 耗时 ~10ms
             const localHeadPromise = this.file.slice(0, sliceBytes).arrayBuffer();
-            const serverHeadPromise = fetchServerRange(0, sliceBytes - 1);
+            const serverHeadPromise = this.fetchServerRange(0, sliceBytes - 1, signal);
 
             let localTailPromise = null;
             let serverTailPromise = null;
             if (size > sliceBytes) {
                 const tailStart = size - sliceBytes;
                 localTailPromise = this.file.slice(tailStart, size).arrayBuffer();
-                serverTailPromise = fetchServerRange(tailStart, size - 1);
+                serverTailPromise = this.fetchServerRange(tailStart, size - 1, signal);
             }
 
             const [localHead, serverHead] = await Promise.all([localHeadPromise, serverHeadPromise]);
-            if (!areBuffersEqual(localHead, serverHead)) {
-                return false; // 首部不同，0.01 秒断定不同！
+            if (!this.areBuffersEqual(localHead, serverHead)) {
+                return false;
             }
 
             if (localTailPromise && serverTailPromise) {
                 const [localTail, serverTail] = await Promise.all([localTailPromise, serverTailPromise]);
-                if (!areBuffersEqual(localTail, serverTail)) {
-                    return false; // 尾部不同，0.01 秒断定不同！
+                if (!this.areBuffersEqual(localTail, serverTail)) {
+                    return false;
                 }
             }
 
-            // 第二级 / 第三级比对
+            // 第二级：<= 32 MiB 文件执行全文 SHA-256（安全上下文优先 Web Crypto，HTTP 降级 Worker 增量算法）
             if (size <= 32 * 1024 * 1024) {
                 try {
-                    const [serverHash, localBuffer] = await Promise.all([
-                        fetch(this.targetUrl + '?hash', { signal, cache: 'no-store' })
-                            .then(r => r.ok ? r.text() : '')
-                            .then(t => t.trim().toLowerCase()),
-                        this.file.arrayBuffer()
-                    ]);
-                    if (serverHash && window.crypto && window.crypto.subtle) {
+                    const hashResp = await fetch(this.targetUrl + '?hash', { signal, cache: 'no-store' });
+                    if (!hashResp.ok) return false;
+                    const serverHash = (await hashResp.text()).trim().toLowerCase();
+                    if (!/^[0-9a-f]{64}$/.test(serverHash)) return false;
+
+                    let localHash = '';
+                    if (window.crypto && window.crypto.subtle) {
+                        const localBuffer = await this.file.arrayBuffer();
                         const digest = await window.crypto.subtle.digest('SHA-256', localBuffer);
-                        const localHash = Array.from(new Uint8Array(digest))
+                        localHash = Array.from(new Uint8Array(digest))
                             .map(b => b.toString(16).padStart(2, '0')).join('');
-                        return serverHash === localHash;
+                    } else {
+                        localHash = await FileHasher.hash(this.file, loaded => {
+                            this.readBytes = loaded;
+                            TransferManager.updateTaskProgressDOM(this);
+                        }, signal);
                     }
-                } catch (_) { }
-                return true;
+                    return serverHash === localHash;
+                } catch (err) {
+                    if (err && err.name === 'AbortError') throw err;
+                    // 无法完成哈希校验时保守返回 false，杜绝误判跳过上传
+                    return false;
+                }
             }
 
-            // 超大文件 (> 32MB) 四分位点抽样
+            // 第三级：超大文件 (> 32 MiB) 四分位点抽样
             const sampleOffsets = [
                 Math.floor(size * 0.25),
                 Math.floor(size * 0.50),
@@ -1309,9 +908,9 @@
                 const end = Math.min(offset + sliceBytes, size);
                 const [localBuf, serverBuf] = await Promise.all([
                     this.file.slice(offset, end).arrayBuffer(),
-                    fetchServerRange(offset, end - 1)
+                    this.fetchServerRange(offset, end - 1, signal)
                 ]);
-                if (!areBuffersEqual(localBuf, serverBuf)) {
+                if (!this.areBuffersEqual(localBuf, serverBuf)) {
                     return false;
                 }
             }
@@ -2265,12 +1864,16 @@
                 }
             }
 
-            // 更新右下角胶囊
+            // 更新右下角胶囊（同步 has-active 状态供移动端空闲自动隐藏）
             document.getElementById('capsuleUpSpeed').innerText = `↑ ${formatSpeed(totalUpSpeed)}`;
             document.getElementById('capsuleDownSpeed').innerText = `↓ ${formatSpeed(totalDownSpeed)}`;
+            const transferCapsule = document.getElementById('transferCapsule');
             const capsuleBadge = document.getElementById('capsuleBadge');
             const headerActiveCount = document.getElementById('headerActiveCount');
 
+            if (transferCapsule) {
+                transferCapsule.classList.toggle('has-active', activeCount > 0);
+            }
             if (activeCount > 0) {
                 capsuleBadge.innerText = activeCount;
                 capsuleBadge.style.display = 'block';
@@ -2286,13 +1889,31 @@
             document.getElementById('tabDownloadBadge').innerText = this.downloadTasks.length;
         },
 
+        renderEmptyState(type) {
+            if (type === 'upload') {
+                return `
+                <div class="task-empty-state">
+                    <div class="empty-task-icon up">↑</div>
+                    <h4>暂无上传任务</h4>
+                    <p>选择手机照片、视频或本地文件即可高速投送至电脑</p>
+                    <button type="button" class="btn btn-primary btn-sm empty-task-btn" data-action="quick-upload">立即上传文件</button>
+                </div>`;
+            }
+            return `
+            <div class="task-empty-state">
+                <div class="empty-task-icon down">↓</div>
+                <h4>暂无下载任务</h4>
+                <p>在文件列表中点击 ⬇ 即可将文件加入高速下载队列</p>
+            </div>`;
+        },
+
         renderTaskList() {
             const uploadList = document.getElementById('uploadTaskList');
             const downloadList = document.getElementById('downloadTaskList');
 
             // 渲染上传列表
             if (this.uploadTasks.length === 0) {
-                uploadList.innerHTML = '<div class="task-empty-state"><p>暂无上传任务</p></div>';
+                uploadList.innerHTML = this.renderEmptyState('upload');
             } else {
                 uploadList.innerHTML = this.taskPage('upload', this.uploadTasks).map(t => {
                     const verifying = t.status === 'verifying';
@@ -2306,8 +1927,8 @@
                                 <span class="task-file-name" title="${escapeHtml(t.filename)}">${escapeHtml(t.filename)}</span>
                             </div>
                             <span class="task-badge-status ${t.status}">${this.getStatusText(t.status)}</span>
-                            ${t.errorMessage ? `<span class="task-error-tip" title="${escapeHtml(t.errorMessage)}">${escapeHtml(t.errorMessage)}</span>` : ''}
                         </div>
+                        ${t.errorMessage ? `<div class="task-error-tip" title="${escapeHtml(t.errorMessage)}">${escapeHtml(t.errorMessage)}</div>` : ''}
                         <div class="task-progress-track">
                             <div class="task-progress-bar ${t.status}" style="width: ${percent}%"></div>
                         </div>
@@ -2326,7 +1947,7 @@
 
             // 渲染下载列表
             if (this.downloadTasks.length === 0) {
-                downloadList.innerHTML = '<div class="task-empty-state"><p>暂无下载任务</p></div>';
+                downloadList.innerHTML = this.renderEmptyState('download');
             } else {
                 downloadList.innerHTML = this.taskPage('download', this.downloadTasks).map(t => {
                     const percent = t.status === 'handedoff' ? 0 : t.totalBytes > 0 ? Math.min(100, t.receivedBytes * 100 / t.totalBytes).toFixed(1) : t.status === 'completed' ? 100 : 0;
@@ -2339,8 +1960,8 @@
                                 ${t.status === 'completed' ? `<span class="task-destination-tag">${escapeHtml(t.savedLocation || '默认目录')}</span>` : ''}
                             </div>
                             <span class="task-badge-status ${t.status}">${this.getStatusText(t.status)}</span>
-                            ${t.errorMessage ? `<span class="task-error-tip" title="${escapeHtml(t.errorMessage)}">${escapeHtml(t.errorMessage)}</span>` : ''}
                         </div>
+                        ${t.errorMessage ? `<div class="task-error-tip" title="${escapeHtml(t.errorMessage)}">${escapeHtml(t.errorMessage)}</div>` : ''}
                         <div class="task-progress-track">
                             <div class="task-progress-bar ${t.status}" style="width: ${percent}%"></div>
                         </div>
@@ -2495,19 +2116,74 @@
     let directoryPage = 0;
     const DIRECTORY_PAGE_SIZE = 200;
     let previewController = null;
+    let previewGallery = [];
+    let previewIndex = -1;
+    let previewTouchStartX = 0;
+    let previewTouchStartY = 0;
+    let searchDebounceTimer = null;
 
-    async function loadDirectory(targetPath, pushState = true) {
+    function getAssetsBaseUrlGlobal() {
+        if (window.DUFS_ASSETS_PREFIX && !window.DUFS_ASSETS_PREFIX.includes('__ASSETS_PREFIX__')) {
+            return window.DUFS_ASSETS_PREFIX;
+        }
+        const scripts = document.querySelectorAll('script[src*="app.js"]');
+        for (const s of scripts) {
+            const src = s.getAttribute('src') || s.src;
+            if (src && src.includes('app.js')) {
+                const idx = src.lastIndexOf('/');
+                if (idx !== -1) return src.substring(0, idx + 1);
+            }
+        }
+        return '/';
+    }
+
+    function filterVisibleItems(rawItems, dirPath) {
+        if (!Array.isArray(rawItems)) return [];
+        const cleanDir = normalizePath(dirPath);
+        if (cleanDir === '/') {
+            const cbEntry = rawItems.find(it => it && it.name === CLIPBOARD_FILE);
+            SharedClipboard.observeMtime(cbEntry ? (cbEntry.mtime || 0) : 0);
+        }
+        return rawItems.filter(it => !isHiddenSystemFile(it, cleanDir));
+    }
+
+    function setSearchMode(mode, triggerReload = true) {
+        const nextMode = mode === 'global' ? 'global' : 'current';
+        state.searchMode = nextMode;
+        const btnCurrent = document.getElementById('searchModeCurrent');
+        const btnGlobal = document.getElementById('searchModeGlobal');
+        const searchInput = document.getElementById('searchInput');
+        if (btnCurrent) btnCurrent.classList.toggle('active', nextMode === 'current');
+        if (btnGlobal) btnGlobal.classList.toggle('active', nextMode === 'global');
+        if (searchInput) {
+            searchInput.placeholder = nextMode === 'global' ? '递归搜索全部子目录...' : '在当前目录过滤文件...';
+        }
+        if (triggerReload) {
+            const kw = searchInput ? searchInput.value.trim() : '';
+            state.searchQuery = kw;
+            if (nextMode === 'global' && kw) {
+                loadDirectory(state.currentPath, false, { searchQuery: kw });
+            } else {
+                loadDirectory(state.currentPath, false, { searchQuery: '' });
+            }
+        }
+    }
+
+    async function loadDirectory(targetPath, pushState = true, options = {}) {
         const generation = ++directoryGeneration;
         directoryLoading = true;
         if (directoryController) directoryController.abort();
         const controller = directoryController = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 15000);
         const cleanPath = normalizePath(targetPath);
+        const searchQuery = typeof options.searchQuery === 'string'
+            ? options.searchQuery.trim()
+            : (state.searchMode === 'global' ? (state.searchQuery || '') : '');
         state.selectedPaths.clear();
         updateBatchDock();
 
         try {
-            const queryUrl = `${cleanPath === '/' ? '' : cleanPath}/?json&_t=${Date.now()}`;
+            const queryUrl = buildDirJsonUrl(cleanPath, searchQuery);
             const response = await fetch(queryUrl, {
                 signal: controller.signal,
                 cache: 'no-store',
@@ -2529,15 +2205,18 @@
             state.allowDelete = data.allow_delete !== false;
             state.allowSearch = data.allow_search !== false;
             state.allowArchive = data.allow_archive !== false;
-            state.items = data.paths || [];
+            state.items = searchQuery
+                ? (data.paths || []).filter(it => !isHiddenSystemFile(it, cleanPath))
+                : filterVisibleItems(data.paths || [], cleanPath);
 
             if (pushState) {
-                history.pushState({ path: cleanPath }, '', cleanPath);
+                history.pushState({ path: cleanPath }, '', encodePathSegments(cleanPath) || '/');
             }
 
             renderBreadcrumbs();
             applyFilterAndSort();
         } catch (err) {
+            if (err.name === 'AbortError' && generation !== directoryGeneration) return;
             if (generation === directoryGeneration) showToast(err.name === 'AbortError' ? '目录加载超时，请刷新重试' : err.message, 'error');
         } finally {
             clearTimeout(timeout);
@@ -2556,7 +2235,16 @@
         const rootItem = document.createElement('span');
         rootItem.className = 'crumb-item' + (parts.length === 0 ? ' current' : '');
         rootItem.innerText = '根目录';
-        rootItem.onclick = () => loadDirectory('/');
+        rootItem.onclick = () => {
+            if (state.searchMode === 'global' && state.searchQuery) {
+                const input = document.getElementById('searchInput');
+                if (input) input.value = '';
+                const clr = document.getElementById('clearSearchBtn');
+                if (clr) clr.style.display = 'none';
+                state.searchQuery = '';
+            }
+            loadDirectory('/');
+        };
         container.appendChild(rootItem);
 
         for (let i = 0; i < parts.length; i++) {
@@ -2569,7 +2257,7 @@
             const item = document.createElement('span');
             const isLast = (i === parts.length - 1);
             item.className = 'crumb-item' + (isLast ? ' current' : '');
-            item.innerText = decodeURIComponent(parts[i]);
+            item.innerText = parts[i];
             if (!isLast) {
                 const target = accumulated;
                 item.onclick = () => loadDirectory(target);
@@ -2605,7 +2293,7 @@
         const keyword = document.getElementById('searchInput').value.trim().toLowerCase();
         let items = [...state.items];
 
-        if (keyword) {
+        if (state.searchMode !== 'global' && keyword) {
             items = items.filter(it => it.name.toLowerCase().includes(keyword));
         }
 
@@ -2650,7 +2338,14 @@
                 totalBytes += (it.size || 0);
             }
         }
-        document.getElementById('statText').innerText = `${dirCount} 个文件夹, ${fileCount} 个文件 (共 ${formatBytes(totalBytes)})`;
+        const prefix = (state.searchMode === 'global' && state.searchQuery) ? '全局命中: ' : '';
+        document.getElementById('statText').innerText = `${prefix}${dirCount} 个文件夹, ${fileCount} 个文件 (共 ${formatBytes(totalBytes)})`;
+        const mobileStats = document.getElementById('mobileDirStats');
+        if (mobileStats) {
+            mobileStats.innerText = (state.searchMode === 'global' && state.searchQuery)
+                ? `命中 ${dirCount + fileCount} 项`
+                : `${dirCount}目录·${fileCount}文件·${formatBytes(totalBytes)}`;
+        }
     }
 
     window.changeDirectoryPage = function (delta) {
@@ -2694,32 +2389,49 @@
 
     function renderListView() {
         const tbody = document.getElementById('fileTableBody');
+        const isGlobalSearch = state.searchMode === 'global' && Boolean(state.searchQuery);
         tbody.innerHTML = state.filteredItems.slice(directoryPage * DIRECTORY_PAGE_SIZE, (directoryPage + 1) * DIRECTORY_PAGE_SIZE).map((item, pageIndex) => {
             const idx = directoryPage * DIRECTORY_PAGE_SIZE + pageIndex;
             const isDir = (item.path_type === 'Dir' || item.path_type === 'SymlinkDir');
             const isSelected = state.selectedPaths.has(item.name);
             const sizeStr = isDir ? '-' : formatBytes(item.size);
             const mtimeStr = formatTime(item.mtime);
+            const shortTime = mtimeStr && mtimeStr !== '-' ? mtimeStr.slice(5) : '';
+            const mobileMeta = isDir
+                ? `文件夹${shortTime ? ' · ' + shortTime : ''}`
+                : `${sizeStr}${shortTime ? ' · ' + shortTime : ''}`;
             const icon = getFileIcon(item);
+            const parts = isGlobalSearch ? splitRelativeDir(item.name) : { dir: '', base: item.name };
 
             return `
             <tr class="file-row ${isSelected ? 'selected' : ''}" data-name="${escapeHtml(item.name)}" data-index="${idx}" data-is-dir="${isDir}" data-size="${item.size || 0}">
                 <td class="col-checkbox">
-                    <input type="checkbox" class="row-checkbox" ${isSelected ? 'checked' : ''}>
+                    <input type="checkbox" class="row-checkbox" ${isSelected ? 'checked' : ''} aria-label="选择 ${escapeHtml(parts.base)}">
                 </td>
                 <td class="col-name" data-action="open">
                     <div class="name-cell">
                         <span class="file-icon">${icon}</span>
-                        <span class="file-name-text">${escapeHtml(item.name)}</span>
+                        <div class="file-name-wrap">
+                            <span class="file-name-text">${escapeHtml(parts.base)}</span>
+                            ${parts.dir ? `<span class="file-subpath-badge">📁 ${escapeHtml(parts.dir)}</span>` : ''}
+                            <span class="mobile-file-meta">${escapeHtml(mobileMeta)}</span>
+                        </div>
                     </div>
                 </td>
                 <td class="col-size">${sizeStr}</td>
                 <td class="col-mtime">${mtimeStr}</td>
                 <td class="col-actions">
-                    ${!isDir ? `<button class="row-action-btn" data-action="download" title="加入传输任务中心下载">⬇ 下载</button>` : ''}
-                    ${isDir ? `<button class="row-action-btn" data-action="zip" title="打包 Zip 下载">📦 打包</button>` : ''}
-                    <button class="row-action-btn" data-action="rename" title="重命名">✏️</button>
-                    <button class="row-action-btn delete" data-action="delete" title="删除">🗑️</button>
+                    <div class="desktop-actions">
+                        ${parts.dir ? `<button class="row-action-btn" data-action="locate" title="打开所在目录">↗<span class="btn-label"> 定位</span></button>` : ''}
+                        ${!isDir ? `<button class="row-action-btn" data-action="download" title="加入传输任务中心下载">⬇<span class="btn-label"> 下载</span></button>` : ''}
+                        ${isDir ? `<button class="row-action-btn" data-action="zip" title="打包 Zip 下载">📦<span class="btn-label"> 打包</span></button>` : ''}
+                        <button class="row-action-btn" data-action="rename" title="重命名">✏️</button>
+                        <button class="row-action-btn delete" data-action="delete" title="删除">🗑️</button>
+                    </div>
+                    <div class="mobile-actions">
+                        ${!isDir ? `<button type="button" class="mobile-act-btn" data-action="download" title="下载">⬇</button>` : `<button type="button" class="mobile-act-btn" data-action="zip" title="打包下载">📦</button>`}
+                        <button type="button" class="mobile-act-btn" data-action="more" title="更多操作">⋯</button>
+                    </div>
                 </td>
             </tr>`;
         }).join('');
@@ -2727,6 +2439,7 @@
 
     function renderGridView() {
         const container = document.getElementById('gridItemsContainer');
+        const isGlobalSearch = state.searchMode === 'global' && Boolean(state.searchQuery);
         container.innerHTML = state.filteredItems.slice(directoryPage * DIRECTORY_PAGE_SIZE, (directoryPage + 1) * DIRECTORY_PAGE_SIZE).map((item, pageIndex) => {
             const idx = directoryPage * DIRECTORY_PAGE_SIZE + pageIndex;
             const isDir = (item.path_type === 'Dir' || item.path_type === 'SymlinkDir');
@@ -2734,18 +2447,21 @@
             const sizeStr = isDir ? '文件夹' : formatBytes(item.size);
             const icon = getFileIcon(item);
             const isImg = isImageFile(item.name);
-            const itemUrl = (state.currentPath === '/' ? '' : state.currentPath) + '/' + encodeURIComponent(item.name);
+            const itemUrl = buildItemUrl(item.name);
+            const parts = isGlobalSearch ? splitRelativeDir(item.name) : { dir: '', base: item.name };
 
             return `
             <div class="grid-card ${isSelected ? 'selected' : ''}" data-name="${escapeHtml(item.name)}" data-index="${idx}" data-is-dir="${isDir}" data-size="${item.size || 0}">
-                <input type="checkbox" class="grid-checkbox" ${isSelected ? 'checked' : ''}>
+                <input type="checkbox" class="grid-checkbox" ${isSelected ? 'checked' : ''} aria-label="选择 ${escapeHtml(parts.base)}">
+                ${!isDir ? `<button type="button" class="grid-dl-btn" data-action="download" title="下载">⬇</button>` : ''}
                 <div class="grid-thumb-box" data-action="open">
                     ${isImg
                     ? `<img class="grid-thumb-img" src="${itemUrl}" alt="" loading="lazy">`
                     : `<span class="grid-icon">${icon}</span>`
                 }
                 </div>
-                <div class="grid-name" data-action="open" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</div>
+                <div class="grid-name" data-action="open" title="${escapeHtml(item.name)}">${escapeHtml(parts.base)}</div>
+                ${parts.dir ? `<div class="grid-subpath" title="${escapeHtml(parts.dir)}">📁 ${escapeHtml(parts.dir)}</div>` : ''}
                 <div class="grid-meta">${sizeStr}</div>
             </div>`;
         }).join('');
@@ -2756,10 +2472,17 @@
     // ==========================================================================
     window.handleItemClick = function (name, isDir) {
         if (isDir) {
-            const nextPath = (state.currentPath === '/' ? '' : state.currentPath) + '/' + name;
+            const nextPath = joinLogicalPath(state.currentPath, name);
+            if (state.searchMode === 'global' && state.searchQuery) {
+                state.searchQuery = '';
+                const input = document.getElementById('searchInput');
+                if (input) input.value = '';
+                const clr = document.getElementById('clearSearchBtn');
+                if (clr) clr.style.display = 'none';
+                setSearchMode('current', false);
+            }
             loadDirectory(nextPath);
         } else {
-            // 打开在线预览
             openPreview(name);
         }
     };
@@ -2807,6 +2530,79 @@
     }
 
     /**
+     * @brief 移动端文件更多操作底部菜单（避免小屏误触删除）
+     */
+    function openItemActionSheet(name) {
+        const sheet = document.getElementById('itemActionSheet');
+        const iconEl = document.getElementById('itemSheetIcon');
+        const nameEl = document.getElementById('itemSheetName');
+        const subEl = document.getElementById('itemSheetSub');
+        const listEl = document.getElementById('itemSheetList');
+        const closeBtn = document.getElementById('itemSheetClose');
+        const cancelBtn = document.getElementById('itemSheetCancelBtn');
+        if (!sheet || !listEl) return;
+
+        const item = state.items.find(it => it.name === name);
+        const isDir = item ? (item.path_type === 'Dir' || item.path_type === 'SymlinkDir') : false;
+        const size = item ? (item.size || 0) : 0;
+        const mtimeStr = item ? formatTime(item.mtime) : '';
+        const { dir, base } = splitRelativeDir(name);
+
+        if (iconEl) iconEl.textContent = item ? getFileIcon(item) : (isDir ? '📁' : '📄');
+        if (nameEl) nameEl.textContent = base;
+        if (subEl) {
+            subEl.textContent = isDir
+                ? `文件夹${mtimeStr && mtimeStr !== '-' ? ' · ' + mtimeStr : ''}`
+                : `${formatBytes(size)}${mtimeStr && mtimeStr !== '-' ? ' · ' + mtimeStr : ''}`;
+        }
+
+        const close = () => sheet.classList.remove('active');
+        if (closeBtn) closeBtn.onclick = close;
+        if (cancelBtn) cancelBtn.onclick = close;
+        sheet.onclick = (e) => { if (e.target === sheet) close(); };
+
+        const actions = [];
+        actions.push({ label: isDir ? '📂 打开文件夹' : '👁️ 在线预览', run: () => window.handleItemClick(name, isDir) });
+        if (dir) {
+            actions.push({
+                label: '↗ 定位所在目录',
+                run: () => {
+                    const destDir = joinLogicalPath(state.currentPath, dir);
+                    state.searchQuery = '';
+                    const input = document.getElementById('searchInput');
+                    if (input) input.value = '';
+                    const clr = document.getElementById('clearSearchBtn');
+                    if (clr) clr.style.display = 'none';
+                    setSearchMode('current', false);
+                    loadDirectory(destDir);
+                }
+            });
+        }
+        if (isDir) {
+            actions.push({ label: '📦 打包 Zip 下载', run: () => window.triggerZipDownload(name) });
+        } else {
+            actions.push({ label: '⬇ 下载文件', run: () => window.triggerDownload(name, size) });
+        }
+        actions.push({ label: '✏️ 重命名', run: () => window.triggerRename(name) });
+        actions.push({ label: '🗑️ 删除', danger: true, run: () => window.triggerDelete(name) });
+
+        listEl.innerHTML = '';
+        for (const act of actions) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'item-sheet-btn' + (act.danger ? ' danger' : '');
+            btn.textContent = act.label;
+            btn.onclick = () => {
+                close();
+                act.run();
+            };
+            listEl.appendChild(btn);
+        }
+
+        sheet.classList.add('active');
+    }
+
+    /**
      * @brief 列表与网格视图事件委托控制器，消灭行内内联事件与单引号语法注入
      */
     function setupFileViewDelegation() {
@@ -2822,9 +2618,23 @@
             const actionBtn = target.closest('[data-action]');
             const action = actionBtn ? actionBtn.dataset.action : null;
 
-            if (action === 'download') {
+            if (action === 'more') {
+                event.stopPropagation();
+                openItemActionSheet(name);
+            } else if (action === 'download') {
                 event.stopPropagation();
                 window.triggerDownload(name, size);
+            } else if (action === 'locate') {
+                event.stopPropagation();
+                const { dir } = splitRelativeDir(name);
+                const destDir = joinLogicalPath(state.currentPath, dir);
+                state.searchQuery = '';
+                const input = document.getElementById('searchInput');
+                if (input) input.value = '';
+                const clr = document.getElementById('clearSearchBtn');
+                if (clr) clr.style.display = 'none';
+                setSearchMode('current', false);
+                loadDirectory(destDir);
             } else if (action === 'zip') {
                 event.stopPropagation();
                 window.triggerZipDownload(name);
@@ -2856,6 +2666,11 @@
         if (gridContainer) {
             gridContainer.addEventListener('click', (e) => {
                 if (e.target.closest('.grid-checkbox')) return;
+                const dlBtn = e.target.closest('[data-action="download"]');
+                if (dlBtn) {
+                    handleAction(dlBtn, e);
+                    return;
+                }
                 const card = e.target.closest('[data-name]');
                 if (!card) return;
                 const isDir = card.dataset.isDir === 'true';
@@ -2872,32 +2687,92 @@
     }
 
     // ==========================================================================
-    // 7. 多媒体与代码在线预览 (Lightbox / Preview)
+    // 7. 多媒体画廊与代码在线预览 (Lightbox / Preview)
     // ==========================================================================
-    async function openPreview(filename) {
+    function closePreview() {
+        if (previewController) previewController.abort();
+        previewController = null;
+        previewGallery = [];
+        previewIndex = -1;
+        const modal = document.getElementById('previewModal');
+        const body = document.getElementById('previewBody');
+        const openNewBtn = document.getElementById('previewOpenNewBtn');
+        const counter = document.getElementById('previewCounter');
+        const prevBtn = document.getElementById('previewPrevBtn');
+        const nextBtn = document.getElementById('previewNextBtn');
+        if (modal) modal.classList.remove('active');
+        if (body) body.innerHTML = '';
+        if (openNewBtn) openNewBtn.style.display = 'none';
+        if (counter) counter.style.display = 'none';
+        if (prevBtn) prevBtn.style.display = 'none';
+        if (nextBtn) nextBtn.style.display = 'none';
+    }
+
+    function navigatePreview(delta) {
+        if (!previewGallery.length || previewIndex < 0) return;
+        const nextIdx = previewIndex + delta;
+        if (nextIdx < 0 || nextIdx >= previewGallery.length) return;
+        openPreview(previewGallery[nextIdx].name, true);
+    }
+
+    async function openPreview(filename, keepGallery = false) {
         if (previewController) previewController.abort();
         const controller = previewController = new AbortController();
         const modal = document.getElementById('previewModal');
         const title = document.getElementById('previewTitle');
         const body = document.getElementById('previewBody');
         const dlBtn = document.getElementById('previewDownloadBtn');
+        const openNewBtn = document.getElementById('previewOpenNewBtn');
+        const counter = document.getElementById('previewCounter');
+        const prevBtn = document.getElementById('previewPrevBtn');
+        const nextBtn = document.getElementById('previewNextBtn');
 
-        const fileUrl = (state.currentPath === '/' ? '' : state.currentPath) + '/' + encodeURIComponent(filename);
-        title.innerText = filename;
+        if (!keepGallery || previewGallery.length === 0) {
+            previewGallery = state.filteredItems.filter(it => it.path_type !== 'Dir' && it.path_type !== 'SymlinkDir');
+        }
+        previewIndex = previewGallery.findIndex(it => it.name === filename);
+
+        const item = state.items.find(it => it.name === filename) || previewGallery[previewIndex] || null;
+        const itemSize = item ? item.size : undefined;
+        const { base: displayName } = splitRelativeDir(filename);
+        const fileUrl = buildItemUrl(filename);
+
+        title.innerText = displayName;
+        title.title = filename;
         body.innerHTML = '<div style="color:var(--text-muted);font-size:14px;">正在加载预览...</div>';
         modal.classList.add('active');
 
+        const hasMulti = previewGallery.length > 1 && previewIndex >= 0;
+        if (counter) {
+            counter.style.display = hasMulti ? 'inline-block' : 'none';
+            counter.innerText = hasMulti ? `${previewIndex + 1} / ${previewGallery.length}` : '';
+        }
+        if (prevBtn) {
+            prevBtn.style.display = hasMulti ? 'flex' : 'none';
+            prevBtn.disabled = previewIndex <= 0;
+        }
+        if (nextBtn) {
+            nextBtn.style.display = hasMulti ? 'flex' : 'none';
+            nextBtn.disabled = previewIndex >= previewGallery.length - 1;
+        }
+
+        if (openNewBtn) {
+            openNewBtn.style.display = isPdfFile(filename) || isImageFile(filename) ? 'inline-flex' : 'none';
+            openNewBtn.onclick = () => window.open(fileUrl, '_blank', 'noopener');
+        }
+
         dlBtn.onclick = () => {
-            const item = state.items.find(it => it.name === filename);
-            TransferManager.addDownloadFile(filename, fileUrl, item ? item.size : 0);
+            window.triggerDownload(filename, itemSize);
         };
 
         if (isImageFile(filename)) {
-            body.innerHTML = `<img class="preview-img" src="${fileUrl}" alt="${escapeHtml(filename)}">`;
-        } else if (['mp4', 'webm', 'ogg', 'mov'].includes(getFileExtension(filename))) {
-            body.innerHTML = `<video class="preview-media" src="${fileUrl}" controls autoplay></video>`;
-        } else if (['mp3', 'wav', 'flac'].includes(getFileExtension(filename))) {
+            body.innerHTML = `<img class="preview-img" src="${fileUrl}" alt="${escapeHtml(displayName)}">`;
+        } else if (isVideoFile(filename)) {
+            body.innerHTML = `<video class="preview-media" src="${fileUrl}" controls autoplay playsinline></video>`;
+        } else if (isAudioFile(filename)) {
             body.innerHTML = `<audio class="preview-media" src="${fileUrl}" controls autoplay style="width:100%;max-width:500px;"></audio>`;
+        } else if (isPdfFile(filename)) {
+            body.innerHTML = `<iframe class="preview-pdf" src="${fileUrl}" title="${escapeHtml(displayName)}"></iframe>`;
         } else if (isTextFile(filename)) {
             try {
                 // 即使服务器忽略 Range，也只消费前 1 MiB，随后主动取消响应体。
@@ -2933,9 +2808,11 @@
                 <div style="text-align:center;padding:40px;">
                     <div style="font-size:48px;margin-bottom:12px;">📄</div>
                     <p style="color:var(--text-secondary);font-size:14px;margin-bottom:16px;">该文件格式不支持在线预览，请直接下载后查看。</p>
-                    <button class="btn btn-primary" onclick="window.triggerDownload('${escapeHtml(filename)}')">下载此文件</button>
+                    <button class="btn btn-primary" id="previewFallbackDownloadBtn" type="button">下载此文件</button>
                 </div>
             `;
+            const fbBtn = document.getElementById('previewFallbackDownloadBtn');
+            if (fbBtn) fbBtn.onclick = () => window.triggerDownload(filename, itemSize);
         }
     }
 
@@ -2943,21 +2820,28 @@
     // 8. 核心 CRUD 操作 (Download, Zip, Mkdir, Delete, Move)
     // ==========================================================================
     window.triggerDownload = function (filename, size) {
-        const fileUrl = (state.currentPath === '/' ? '' : state.currentPath) + '/' + encodeURIComponent(filename);
-        const task = TransferManager.addDownloadFile(filename, fileUrl, size);
+        const fileUrl = buildItemUrl(filename);
+        const { base } = splitRelativeDir(filename);
+        const task = TransferManager.addDownloadFile(base, fileUrl, size);
         if (task.status === 'awaiting-save') task.chooseLocation();
     };
 
     window.triggerZipDownload = function (dirname) {
-        const targetUrl = (state.currentPath === '/' ? '' : state.currentPath) + '/' + encodeURIComponent(dirname) + '/?zip';
+        const targetUrl = buildItemUrl(dirname) + '/?zip';
         window.open(targetUrl, '_blank');
     };
 
     window.triggerRename = function (oldName) {
-        openPromptModal('重命名', oldName, async (newName) => {
-            if (!newName || newName === oldName) return;
-            const srcUrl = (state.currentPath === '/' ? '' : state.currentPath) + '/' + encodeURIComponent(oldName);
-            const dstUrl = (state.currentPath === '/' ? '' : state.currentPath) + '/' + encodeURIComponent(newName);
+        const { dir, base } = splitRelativeDir(oldName);
+        openPromptModal('重命名', base, async (newBase) => {
+            if (!newBase || newBase === base) return;
+            if (newBase.includes('/') || newBase.includes('\\') || newBase === '..' || newBase === '.') {
+                showToast('名称不能包含斜杠或相对路径符号', 'error');
+                return;
+            }
+            const newName = dir ? `${dir}/${newBase}` : newBase;
+            const srcUrl = buildItemUrl(oldName);
+            const dstUrl = buildItemUrl(newName);
 
             try {
                 const res = await fetch(srcUrl, {
@@ -2965,7 +2849,7 @@
                     headers: { 'Destination': dstUrl }
                 });
                 if (!res.ok) throw new Error(`重命名失败 (HTTP ${res.status})`);
-                showToast(`已成功重命名为: ${newName}`, 'success');
+                showToast(`已成功重命名为: ${newBase}`, 'success');
                 loadDirectory(state.currentPath, false);
             } catch (err) {
                 showToast(err.message, 'error');
@@ -2974,12 +2858,13 @@
     };
 
     window.triggerDelete = function (name) {
-        openConfirmModal('确认删除', `确定要彻底删除 "${name}" 吗？此操作无法撤销。`, async () => {
-            const targetUrl = (state.currentPath === '/' ? '' : state.currentPath) + '/' + encodeURIComponent(name);
+        const { base } = splitRelativeDir(name);
+        openConfirmModal('确认删除', `确定要彻底删除 "${base}" 吗？此操作无法撤销。`, async () => {
+            const targetUrl = buildItemUrl(name);
             try {
                 const res = await fetch(targetUrl, { method: 'DELETE' });
                 if (!res.ok) throw new Error(`删除失败 (HTTP ${res.status})`);
-                showToast(`已删除: ${name}`, 'success');
+                showToast(`已删除: ${base}`, 'success');
                 loadDirectory(state.currentPath, false);
             } catch (err) {
                 showToast(err.message, 'error');
@@ -3120,17 +3005,38 @@
         }
         updateTableHeaderSort();
 
-        // 4. 搜索框绑定
+        // 4. 搜索框与全局递归搜索模式绑定
         const searchInput = document.getElementById('searchInput');
         const clearSearchBtn = document.getElementById('clearSearchBtn');
+        const searchModeCurrent = document.getElementById('searchModeCurrent');
+        const searchModeGlobal = document.getElementById('searchModeGlobal');
+
+        if (searchModeCurrent) searchModeCurrent.onclick = () => setSearchMode('current');
+        if (searchModeGlobal) searchModeGlobal.onclick = () => setSearchMode('global');
+
         searchInput.oninput = () => {
+            const kw = searchInput.value.trim();
+            state.searchQuery = kw;
             clearSearchBtn.style.display = searchInput.value ? 'block' : 'none';
-            applyFilterAndSort();
+            if (state.searchMode === 'global') {
+                clearTimeout(searchDebounceTimer);
+                searchDebounceTimer = setTimeout(() => {
+                    loadDirectory(state.currentPath, false, { searchQuery: kw });
+                }, 300);
+            } else {
+                applyFilterAndSort();
+            }
         };
         clearSearchBtn.onclick = () => {
+            clearTimeout(searchDebounceTimer);
             searchInput.value = '';
+            state.searchQuery = '';
             clearSearchBtn.style.display = 'none';
-            applyFilterAndSort();
+            if (state.searchMode === 'global') {
+                loadDirectory(state.currentPath, false, { searchQuery: '' });
+            } else {
+                applyFilterAndSort();
+            }
         };
 
         // 5. 上一级按钮
@@ -3162,10 +3068,9 @@
 
         document.getElementById('batchDownloadBtn').onclick = () => {
             const items = new Map(state.items.map(item => [item.name, item]));
-            const directory = state.currentPath === '/' ? '' : state.currentPath;
             const files = Array.from(state.selectedPaths).map(name => items.get(name))
                 .filter(item => item && !['Dir', 'SymlinkDir'].includes(item.path_type))
-                .map(item => ({ name: item.name, url: directory + '/' + encodeURIComponent(item.name), size: item.size }));
+                .map(item => ({ name: splitRelativeDir(item.name).base, url: buildItemUrl(item.name), size: item.size }));
             // 在用户点击事件中请求目录选择，保持浏览器要求的用户激活。
             TransferManager.addDownloadFiles(files);
             state.selectedPaths.clear();
@@ -3175,7 +3080,7 @@
 
         document.getElementById('batchZipBtn').onclick = () => {
             openConfirmModal('打包整目录', '服务端仅支持打包当前整个目录（非仅选中项），确定要打包下载当前目录所有内容吗？', () => {
-                const targetUrl = (state.currentPath === '/' ? '' : state.currentPath) + '/?zip';
+                const targetUrl = (encodePathSegments(state.currentPath) || '') + '/?zip';
                 window.open(targetUrl, '_blank');
             });
         };
@@ -3188,7 +3093,7 @@
                 let failCount = 0;
 
                 for (const name of names) {
-                    const targetUrl = (state.currentPath === '/' ? '' : state.currentPath) + '/' + encodeURIComponent(name);
+                    const targetUrl = buildItemUrl(name);
                     try {
                         const res = await fetch(targetUrl, { method: 'DELETE' });
                         if (res.ok) {
@@ -3374,7 +3279,11 @@
         document.getElementById('newFolderBtn').onclick = () => {
             openPromptModal('新建文件夹', '新建文件夹', async (folderName) => {
                 if (!folderName) return;
-                const targetUrl = (state.currentPath === '/' ? '' : state.currentPath) + '/' + encodeURIComponent(folderName);
+                if (folderName.includes('/') || folderName.includes('\\') || folderName === '..' || folderName === '.') {
+                    showToast('文件夹名不能包含斜杠或相对路径符号', 'error');
+                    return;
+                }
+                const targetUrl = buildItemUrl(folderName);
                 try {
                     const res = await fetch(targetUrl, { method: 'MKCOL' });
                     if (!res.ok) throw new Error(`新建文件夹失败 (HTTP ${res.status})`);
@@ -3388,7 +3297,7 @@
 
         // 10. 打包下载当前目录
         document.getElementById('downloadZipBtn').onclick = () => {
-            const targetUrl = (state.currentPath === '/' ? '' : state.currentPath) + '/?zip';
+            const targetUrl = (encodePathSegments(state.currentPath) || '') + '/?zip';
             window.open(targetUrl, '_blank');
         };
 
@@ -3406,6 +3315,17 @@
         const tabDown = document.getElementById('tabDownloadBtn');
         const upList = document.getElementById('uploadTaskList');
         const downList = document.getElementById('downloadTaskList');
+
+        // 空状态快捷上传按钮事件委托
+        if (upList) {
+            upList.addEventListener('click', (e) => {
+                const btn = e.target.closest('[data-action="quick-upload"]');
+                if (!btn) return;
+                TransferManager.closeDrawer();
+                const uploadBtn = document.getElementById('uploadFileBtn');
+                if (uploadBtn) uploadBtn.click();
+            });
+        }
 
         tabUp.onclick = () => {
             tabUp.classList.add('active');
@@ -3493,53 +3413,91 @@
             }
         });
 
-        function getAssetsBaseUrl() {
-            if (window.DUFS_ASSETS_PREFIX && !window.DUFS_ASSETS_PREFIX.includes('__ASSETS_PREFIX__')) {
-                return window.DUFS_ASSETS_PREFIX;
-            }
-            const scripts = document.querySelectorAll('script[src*="app.js"]');
-            for (const s of scripts) {
-                const src = s.getAttribute('src') || s.src;
-                if (src && src.includes('app.js')) {
-                    const idx = src.lastIndexOf('/');
-                    if (idx !== -1) {
-                        return src.substring(0, idx + 1);
-                    }
-                }
-            }
-            return '/';
-        }
+        // 13. 扫码弹窗 (智能纠正回环 IP，支持多物理网卡切换，彻底移除硬编码兜底 IP)
+        const renderQrModalTarget = (targetUrl, box, urlText) => {
+            urlText.innerText = targetUrl;
+            renderSvgQrCode(targetUrl, box);
+        };
 
-        // 13. 扫码弹窗 (智能纠正 127.0.0.1 为真实物理局域网 IP，严格绑定 5000 核心端口，确保手机秒通)
         document.getElementById('qrModalBtn').onclick = async () => {
             const modal = document.getElementById('qrModal');
             const urlText = document.getElementById('modalQrUrlText');
             const box = document.getElementById('modalQrCodeBox');
+            const nicTabs = document.getElementById('qrInterfaceTabs');
 
-            // 优先获取真实的物理局域网信息
-            if (!state.serverInfo) {
-                try {
-                    const assetsUrl = getAssetsBaseUrl();
-                    const resp = await fetch(assetsUrl + 'server-info.json?t=' + Date.now());
-                    if (resp.ok) {
-                        state.serverInfo = await resp.json();
+            // 每次打开刷新最新网络拓扑快照（避免切换 Wi-Fi 后使用旧缓存）
+            try {
+                const assetsUrl = getAssetsBaseUrlGlobal();
+                const resp = await fetch(assetsUrl + 'server-info.json?t=' + Date.now(), { cache: 'no-store' });
+                if (resp.ok) {
+                    state.serverInfo = await resp.json();
+                }
+            } catch (_) { }
+
+            const info = state.serverInfo;
+            const encodedDir = encodePathSegments(state.currentPath) || '/';
+            const servicePort = (info && info.port) ? info.port : (window.location.port || (window.location.protocol === 'https:' ? 443 : 80));
+            const isLoopback = window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost';
+
+            // 构建物理网卡候选列表
+            let candidates = [];
+            if (info && Array.isArray(info.interfaces) && info.interfaces.length > 0) {
+                candidates = info.interfaces.map(nic => ({
+                    label: `${nic.is_primary ? '主网卡 · ' : ''}${nic.name || nic.ip} (${nic.ip})`,
+                    url: `${window.location.protocol}//${nic.ip}:${servicePort}${encodedDir}`
+                }));
+            } else if (info && Array.isArray(info.all_urls) && info.all_urls.length > 0) {
+                candidates = info.all_urls.map((rawUrl, i) => {
+                    try {
+                        const u = new URL(rawUrl);
+                        return {
+                            label: `${i === 0 ? '主地址 · ' : '备用 · '}${u.hostname}`,
+                            url: `${window.location.protocol}//${u.hostname}:${servicePort}${encodedDir}`
+                        };
+                    } catch (_) {
+                        return null;
                     }
-                } catch (e) { }
+                }).filter(Boolean);
+            } else if (info && info.primary_ip) {
+                candidates = [{
+                    label: `主地址 (${info.primary_ip})`,
+                    url: `${window.location.protocol}//${info.primary_ip}:${servicePort}${encodedDir}`
+                }];
             }
 
-            // 核心安全与网络策略：
-            // 手机必须访问真实的物理局域网 IP，且必须连接 dufs 核心文件服务端口 (默认 5000)
-            // 绝不允许使用 5050 等本机回环专用端口
-            const servicePort = (state.serverInfo && state.serverInfo.port) ? state.serverInfo.port : 5000;
-            const isLoopback = window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost';
-            const lanIp = (state.serverInfo && state.serverInfo.primary_ip)
-                ? state.serverInfo.primary_ip
-                : (isLoopback ? '192.168.3.49' : window.location.hostname);
+            if (candidates.length === 0) {
+                if (isLoopback) {
+                    urlText.innerText = '未检测到局域网 IP 配置';
+                    box.innerHTML = `<div style="padding:18px;color:var(--warning,#f59e0b);font-size:13px;line-height:1.6;">未能读取到 <code>server-info.json</code> 中的局域网物理 IP。<br>请通过启动器脚本运行服务，或查看控制台显示的真实局域网网址。</div>`;
+                    if (nicTabs) nicTabs.style.display = 'none';
+                    modal.classList.add('active');
+                    return;
+                }
+                const hostUrl = `${window.location.protocol}//${window.location.host}${encodedDir}`;
+                candidates = [{ label: window.location.hostname, url: hostUrl }];
+            }
 
-            const targetUrl = window.location.protocol + '//' + lanIp + ':' + servicePort + window.location.pathname;
+            if (nicTabs) {
+                if (candidates.length > 1) {
+                    nicTabs.style.display = 'flex';
+                    nicTabs.innerHTML = candidates.map((c, idx) =>
+                        `<button type="button" class="qr-nic-btn ${idx === 0 ? 'active' : ''}" data-nic-idx="${idx}" title="${escapeHtml(c.url)}">${escapeHtml(c.label)}</button>`
+                    ).join('');
+                    nicTabs.querySelectorAll('.qr-nic-btn').forEach(btn => {
+                        btn.onclick = () => {
+                            nicTabs.querySelectorAll('.qr-nic-btn').forEach(b => b.classList.remove('active'));
+                            btn.classList.add('active');
+                            const selected = candidates[Number(btn.dataset.nicIdx)];
+                            if (selected) renderQrModalTarget(selected.url, box, urlText);
+                        };
+                    });
+                } else {
+                    nicTabs.style.display = 'none';
+                    nicTabs.innerHTML = '';
+                }
+            }
 
-            urlText.innerText = targetUrl;
-            renderSvgQrCode(targetUrl, box);
+            renderQrModalTarget(candidates[0].url, box, urlText);
             modal.classList.add('active');
         };
         document.getElementById('qrModalClose').onclick = () => {
@@ -3547,20 +3505,92 @@
         };
         document.getElementById('copyUrlBtn').onclick = () => {
             const url = document.getElementById('modalQrUrlText').innerText;
-            navigator.clipboard.writeText(url).then(() => {
+            if (!url || url.startsWith('未检测到')) return;
+            copyTextToClipboard(url).then(() => {
                 showToast('已复制局域网访问链接！', 'success');
             }).catch(() => {
                 showToast('复制失败，请手动长按复制', 'error');
             });
         };
 
-        // 14. 预览弹窗关闭
-        document.getElementById('previewCloseBtn').onclick = () => {
-            if (previewController) previewController.abort();
-            previewController = null;
-            document.getElementById('previewModal').classList.remove('active');
-            document.getElementById('previewBody').innerHTML = '';
-        };
+        // 14. 预览弹窗控制与触屏左右滑动
+        document.getElementById('previewCloseBtn').onclick = closePreview;
+        const previewPrevBtn = document.getElementById('previewPrevBtn');
+        const previewNextBtn = document.getElementById('previewNextBtn');
+        if (previewPrevBtn) previewPrevBtn.onclick = () => navigatePreview(-1);
+        if (previewNextBtn) previewNextBtn.onclick = () => navigatePreview(1);
+        const previewBodyEl = document.getElementById('previewBody');
+        if (previewBodyEl) {
+            previewBodyEl.addEventListener('touchstart', (e) => {
+                if (e.touches && e.touches.length === 1) {
+                    previewTouchStartX = e.touches[0].clientX;
+                    previewTouchStartY = e.touches[0].clientY;
+                }
+            }, { passive: true });
+            previewBodyEl.addEventListener('touchend', (e) => {
+                if (!e.changedTouches || e.changedTouches.length !== 1) return;
+                const dx = e.changedTouches[0].clientX - previewTouchStartX;
+                const dy = e.changedTouches[0].clientY - previewTouchStartY;
+                if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+                    navigatePreview(dx < 0 ? 1 : -1);
+                }
+            }, { passive: true });
+        }
+
+        // 跨设备共享快贴板初始化
+        SharedClipboard.init();
+
+        // 全局键盘快捷键 (Esc 关闭弹窗/抽屉、左右键切图、Enter 提交输入框)
+        document.addEventListener('keydown', (e) => {
+            const previewModal = document.getElementById('previewModal');
+            if (e.key === 'ArrowLeft' && previewModal && previewModal.classList.contains('active')) {
+                e.preventDefault();
+                navigatePreview(-1);
+                return;
+            }
+            if (e.key === 'ArrowRight' && previewModal && previewModal.classList.contains('active')) {
+                e.preventDefault();
+                navigatePreview(1);
+                return;
+            }
+            if (e.key === 'Enter' && e.target && e.target.id === 'promptInput') {
+                const promptModal = document.getElementById('promptModal');
+                if (promptModal && promptModal.classList.contains('active')) {
+                    e.preventDefault();
+                    document.getElementById('promptConfirmBtn').click();
+                }
+                return;
+            }
+            if (e.key === 'Escape') {
+                const modalOrder = [
+                    'confirmModal',
+                    'promptModal',
+                    'itemActionSheet',
+                    'downloadLocationModal',
+                    'downloadSettingsModal',
+                    'clipboardModal',
+                    'qrModal',
+                    'mobileFolderModal',
+                    'mobileMediaActionSheet'
+                ];
+                if (previewModal && previewModal.classList.contains('active')) {
+                    closePreview();
+                    return;
+                }
+                for (const id of modalOrder) {
+                    const el = document.getElementById(id);
+                    if (el && el.classList.contains('active')) {
+                        el.classList.remove('active');
+                        if (id === 'clipboardModal') SharedClipboard.stopPolling();
+                        return;
+                    }
+                }
+                const transferDrawer = document.getElementById('transferDrawer');
+                if (transferDrawer && transferDrawer.classList.contains('active')) {
+                    transferDrawer.classList.remove('active');
+                }
+            }
+        });
 
         // 15. 下载路径设置初始化与事件绑定 (参考百度网盘与 GitHub)
         DownloadPathManager.init();
@@ -3692,39 +3722,284 @@
 
         // 15. SPA 浏览器历史前进/后退
         window.onpopstate = (e) => {
-            const path = (e.state && e.state.path) ? e.state.path : window.location.pathname;
+            const path = (e.state && e.state.path) ? e.state.path : decodePathname(window.location.pathname);
             loadDirectory(path, false);
         };
 
-        // 16. 首屏数据加载 (优先解析 __INDEX_DATA__)
+        // 16. 首屏数据加载 (优先解析 dufs 注入的 window.DUFS_INDEX_DATA，零额外二次请求)
         let firstLoaded = false;
-        if (window.__INDEX_DATA__ && window.__INDEX_DATA__ !== '__INDEX_DATA__') {
+        const rawIndexData = window.DUFS_INDEX_DATA;
+        if (typeof rawIndexData === 'string' && rawIndexData.length > 0 && !rawIndexData.includes('__INDEX_DATA__')) {
             try {
-                const jsonStr = decodeURIComponent(escape(atob(window.__INDEX_DATA__)));
+                const binary = atob(rawIndexData);
+                const bytes = new Uint8Array(binary.length);
+                for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+                const jsonStr = new TextDecoder('utf-8').decode(bytes);
                 const data = JSON.parse(jsonStr);
-                state.currentPath = normalizePath(window.location.pathname);
+                const logicalDir = normalizePath(data.href || decodePathname(window.location.pathname));
+                state.currentPath = logicalDir;
                 state.uriPrefix = data.uri_prefix || '/';
                 state.allowUpload = data.allow_upload !== false;
                 state.allowDelete = data.allow_delete !== false;
                 state.allowSearch = data.allow_search !== false;
                 state.allowArchive = data.allow_archive !== false;
-                state.items = data.paths || [];
+                state.items = filterVisibleItems(data.paths || [], logicalDir);
 
                 renderBreadcrumbs();
                 applyFilterAndSort();
                 firstLoaded = true;
-            } catch (e) {
-                // 解码失败时 fallback
+            } catch (_) {
+                // 解码失败时回退至异步拉取
             }
         }
 
         if (!firstLoaded) {
-            loadDirectory(window.location.pathname, false);
+            loadDirectory(decodePathname(window.location.pathname), false);
         }
 
         // 17. 启动跨设备文件变动实时感知引擎
         DirectoryWatcher.start();
     }
+
+    // ==========================================================================
+    // 跨设备共享快贴板 (Shared Clipboard，基于根目录隐藏文件 .lan-clipboard.json)
+    // ==========================================================================
+    const SharedClipboard = {
+        fileUrl: '/' + CLIPBOARD_FILE,
+        maxItems: 20,
+        items: [],
+        lastSeenMtime: null,
+        pollTimer: null,
+        saving: false,
+
+        init() {
+            const openBtn = document.getElementById('clipboardBtn');
+            const closeBtn = document.getElementById('clipboardModalClose');
+            const refreshBtn = document.getElementById('clipboardRefreshBtn');
+            const clearBtn = document.getElementById('clipboardClearBtn');
+            const sendBtn = document.getElementById('clipboardSendBtn');
+            const input = document.getElementById('clipboardInput');
+            const list = document.getElementById('clipboardList');
+
+            if (openBtn) openBtn.onclick = () => this.open();
+            if (closeBtn) closeBtn.onclick = () => this.close();
+            if (refreshBtn) refreshBtn.onclick = () => this.load(true);
+            if (clearBtn) clearBtn.onclick = () => this.clearAll();
+            if (sendBtn) sendBtn.onclick = () => this.sendCurrent();
+            if (input) {
+                input.addEventListener('keydown', (e) => {
+                    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                        e.preventDefault();
+                        this.sendCurrent();
+                    }
+                });
+            }
+            if (list) {
+                list.addEventListener('click', (e) => {
+                    const copyBtn = e.target.closest('[data-cb-copy]');
+                    if (copyBtn) {
+                        const item = this.items.find(it => it.id === copyBtn.dataset.cbCopy);
+                        if (item) {
+                            copyTextToClipboard(item.text)
+                                .then(() => showToast('已复制到剪贴板', 'success'))
+                                .catch(() => showToast('复制失败，请手动选中复制', 'error'));
+                        }
+                        return;
+                    }
+                    const delBtn = e.target.closest('[data-cb-del]');
+                    if (delBtn) {
+                        this.deleteItem(delBtn.dataset.cbDel);
+                    }
+                });
+            }
+        },
+
+        isOpen() {
+            const modal = document.getElementById('clipboardModal');
+            return Boolean(modal && modal.classList.contains('active'));
+        },
+
+        setUnread(flag) {
+            const dot = document.getElementById('clipboardUnreadDot');
+            if (dot) dot.style.display = flag ? 'block' : 'none';
+        },
+
+        observeMtime(mtime) {
+            if (this.lastSeenMtime === null) {
+                this.lastSeenMtime = mtime || 0;
+                return;
+            }
+            if (mtime && mtime > this.lastSeenMtime) {
+                this.lastSeenMtime = mtime;
+                if (!this.isOpen()) {
+                    this.setUnread(true);
+                } else {
+                    this.load(false);
+                }
+            }
+        },
+
+        async open() {
+            const modal = document.getElementById('clipboardModal');
+            if (!modal) return;
+            modal.classList.add('active');
+            this.setUnread(false);
+            await this.load(false);
+            this.startPolling();
+            const input = document.getElementById('clipboardInput');
+            if (input && !isMobileDevice()) input.focus();
+        },
+
+        close() {
+            const modal = document.getElementById('clipboardModal');
+            if (modal) modal.classList.remove('active');
+            this.stopPolling();
+        },
+
+        startPolling() {
+            this.stopPolling();
+            this.pollTimer = setInterval(() => {
+                if (!this.isOpen()) {
+                    this.stopPolling();
+                    return;
+                }
+                if (!this.saving) this.load(false);
+            }, 2500);
+        },
+
+        stopPolling() {
+            if (this.pollTimer) {
+                clearInterval(this.pollTimer);
+                this.pollTimer = null;
+            }
+        },
+
+        async fetchRemote() {
+            const resp = await fetch(`${this.fileUrl}?_t=${Date.now()}`, { cache: 'no-store' });
+            if (resp.status === 404) return [];
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const data = await resp.json();
+            return Array.isArray(data && data.items) ? data.items : [];
+        },
+
+        async saveRemote(items) {
+            const payload = JSON.stringify({ version: 1, items }, null, 2);
+            const resp = await fetch(this.fileUrl, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json; charset=utf-8' },
+                body: payload
+            });
+            if (!resp.ok) throw new Error(`保存失败 (HTTP ${resp.status})`);
+            this.lastSeenMtime = Date.now();
+        },
+
+        async load(showFeedback = false) {
+            try {
+                const items = await this.fetchRemote();
+                this.items = items;
+                this.render();
+                if (showFeedback) showToast('快贴板已同步', 'info', 1800);
+            } catch (err) {
+                if (showFeedback) showToast(`同步快贴板失败：${err.message}`, 'error');
+            }
+        },
+
+        async sendCurrent() {
+            const input = document.getElementById('clipboardInput');
+            if (!input || this.saving) return;
+            const text = input.value;
+            if (!text.trim()) {
+                showToast('请输入要共享的文字或链接', 'info');
+                return;
+            }
+            if (text.length > 65536) {
+                showToast('单条文本不能超过 64 KB', 'error');
+                return;
+            }
+            this.saving = true;
+            try {
+                const latest = await this.fetchRemote().catch(() => this.items);
+                const newItem = {
+                    id: 'cb_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
+                    text,
+                    time: Date.now(),
+                    sender: isMobileDevice() ? '手机端' : '桌面端'
+                };
+                const next = [newItem, ...latest].slice(0, this.maxItems);
+                await this.saveRemote(next);
+                this.items = next;
+                input.value = '';
+                this.render();
+                showToast('已发送到跨设备快贴板', 'success', 2000);
+            } catch (err) {
+                showToast(`发送失败：${err.message}`, 'error');
+            } finally {
+                this.saving = false;
+            }
+        },
+
+        async deleteItem(id) {
+            if (this.saving) return;
+            this.saving = true;
+            try {
+                const latest = await this.fetchRemote().catch(() => this.items);
+                const next = latest.filter(it => it.id !== id);
+                await this.saveRemote(next);
+                this.items = next;
+                this.render();
+            } catch (err) {
+                showToast(`删除失败：${err.message}`, 'error');
+            } finally {
+                this.saving = false;
+            }
+        },
+
+        async clearAll() {
+            if (!this.items.length) return;
+            openConfirmModal('清空快贴板', '确定清空全部共享文本记录吗？', async () => {
+                this.saving = true;
+                try {
+                    await this.saveRemote([]);
+                    this.items = [];
+                    this.render();
+                    showToast('快贴板已清空', 'success');
+                } catch (err) {
+                    showToast(`清空失败：${err.message}`, 'error');
+                } finally {
+                    this.saving = false;
+                }
+            });
+        },
+
+        render() {
+            const list = document.getElementById('clipboardList');
+            if (!list) return;
+            if (!this.items.length) {
+                list.innerHTML = '<div class="task-empty-state"><p>暂无共享文本记录</p></div>';
+                return;
+            }
+            list.innerHTML = this.items.map(it => {
+                const urls = extractSafeUrls(it.text);
+                const senderIcon = it.sender === '手机端' ? '📱' : '💻';
+                const linkBtns = urls.map(u =>
+                    `<a class="task-action-btn clipboard-link-btn" href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer">↗ 打开链接</a>`
+                ).join('');
+                return `
+                <div class="clipboard-item">
+                    <div class="clipboard-item-meta">
+                        <span>${senderIcon} ${escapeHtml(it.sender || '未知设备')}</span>
+                        <span>${formatTime(it.time)}</span>
+                    </div>
+                    <div class="clipboard-item-text">${escapeHtml(it.text)}</div>
+                    <div class="clipboard-item-actions">
+                        <button type="button" class="task-action-btn primary" data-cb-copy="${escapeHtml(it.id)}">📋 复制</button>
+                        ${linkBtns}
+                        <button type="button" class="task-action-btn danger" data-cb-del="${escapeHtml(it.id)}">删除</button>
+                    </div>
+                </div>`;
+            }).join('');
+        }
+    };
 
     // ==========================================================================
     // 跨设备目录变动实时感知引擎 (Directory Watcher)
@@ -3764,10 +4039,12 @@
 
         async checkNow() {
             if (this.checking || directoryLoading) return;
+            // 全局搜索模式下不覆盖搜索结果
+            if (state.searchMode === 'global' && state.searchQuery) return;
             this.checking = true;
             try {
                 const current = state.currentPath;
-                const queryUrl = `${current === '/' ? '' : current}/?json&_t=${Date.now()}`;
+                const queryUrl = buildDirJsonUrl(current, '');
                 const resp = await fetch(queryUrl, {
                     cache: 'no-store',
                     headers: {
@@ -3778,10 +4055,10 @@
                 if (!resp.ok) return;
                 const data = await resp.json();
 
-                // 若探测返回时用户已经切换了目录，跳过
-                if (state.currentPath !== current) return;
+                // 若探测返回时用户已经切换了目录或进入全局搜索，跳过
+                if (state.currentPath !== current || (state.searchMode === 'global' && state.searchQuery)) return;
 
-                const newItems = data.paths || [];
+                const newItems = filterVisibleItems(data.paths || [], current);
                 if (this.hasChanged(state.items, newItems)) {
                     state.items = newItems;
                     state.uriPrefix = data.uri_prefix || '/';
@@ -3790,19 +4067,35 @@
                     state.allowSearch = data.allow_search !== false;
                     state.allowArchive = data.allow_archive !== false;
 
-                    // 保留用户原先选中的路径集合（如果有选中的话）
+                    // 保留用户原先选中的文件集合（selectedPaths 存储的是 item.name）
                     const validSelected = new Set();
                     for (const item of newItems) {
-                        const itemPath = (state.currentPath === '/' ? '' : state.currentPath) + '/' + item.name;
-                        if (state.selectedPaths.has(itemPath)) {
-                            validSelected.add(itemPath);
+                        if (state.selectedPaths.has(item.name)) {
+                            validSelected.add(item.name);
                         }
                     }
                     state.selectedPaths = validSelected;
                     updateBatchDock();
 
-                    // 平滑重绘列表与卡片，更新顶部统计，不改变滚动条与过滤状态
+                    // 平滑重绘列表与卡片，更新顶部统计
                     applyFilterAndSort();
+                }
+
+                // 若当前在子目录且快贴板未打开，用轻量 HEAD 探测快贴板更新以点亮红点
+                if (current !== '/' && !SharedClipboard.isOpen()) {
+                    try {
+                        const headResp = await fetch(`${SharedClipboard.fileUrl}?_t=${Date.now()}`, {
+                            method: 'HEAD',
+                            cache: 'no-store'
+                        });
+                        if (headResp.ok) {
+                            const lm = headResp.headers.get('Last-Modified');
+                            if (lm) {
+                                const ts = Date.parse(lm);
+                                if (!Number.isNaN(ts)) SharedClipboard.observeMtime(ts);
+                            }
+                        }
+                    } catch (_) { }
                 }
             } catch (_) {
                 // 静默忽略网络探测波动

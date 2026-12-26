@@ -1,4 +1,3 @@
-using System.Security.Cryptography;
 using System;
 using System.IO;
 using System.Net;
@@ -6,6 +5,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Collections.Generic;
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
 using System.Threading;
 using System.Runtime.InteropServices;
 using System.Web.Script.Serialization;
@@ -19,13 +19,17 @@ public sealed class LanCopyJob {
     public bool isDirectory;
     internal string source, destination;
     internal volatile bool cancelled;
+    internal long finishedTicks;
 }
 
-/** 绑定回环地址的高速文件复制代理与剪贴板/现代选择器接口 */
+/** 绑定回环地址的高速文件复制、系统选择器与剪贴板接口（严格 Origin + Token 鉴权） */
 public sealed class LanNativeServer {
-    private readonly string shared, origin, backend;
+    private const int MaxHistoryJobs = 200;
+    private readonly string shared, token;
+    private readonly HashSet<string> allowedOrigins;
     private readonly TcpListener listener;
     private readonly ConcurrentDictionary<string, LanCopyJob> jobs = new ConcurrentDictionary<string, LanCopyJob>();
+    private readonly ConcurrentQueue<string> finishedOrder = new ConcurrentQueue<string>();
     private readonly BlockingCollection<LanCopyJob> queue = new BlockingCollection<LanCopyJob>();
     private volatile bool stopped;
     private Thread copyThread;
@@ -47,11 +51,23 @@ public sealed class LanNativeServer {
         public IntPtr Handle { get { return hwnd; } }
     }
 
-    public LanNativeServer(string sharedDir, int dufsPort, int port) {
+    public LanNativeServer(string sharedDir, int dufsPort, int port)
+        : this(sharedDir, dufsPort, port, null) {
+    }
+
+    public LanNativeServer(string sharedDir, int dufsPort, int port, string authToken) {
         shared = Path.GetFullPath(sharedDir);
-        if (shared.Length > Path.GetPathRoot(shared).Length) shared = shared.TrimEnd(Path.DirectorySeparatorChar);
-        origin = "http://127.0.0.1:" + port;
-        backend = "http://127.0.0.1:" + dufsPort;
+        string root = Path.GetPathRoot(shared);
+        if (!string.IsNullOrEmpty(root) && shared.Length > root.Length) {
+            shared = shared.TrimEnd(Path.DirectorySeparatorChar);
+        }
+        token = string.IsNullOrEmpty(authToken) ? Guid.NewGuid().ToString("N") : authToken;
+        allowedOrigins = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+            "http://127.0.0.1:" + dufsPort,
+            "http://localhost:" + dufsPort,
+            "http://127.0.0.1:" + port,
+            "http://localhost:" + port
+        };
         listener = new TcpListener(IPAddress.Loopback, port);
     }
 
@@ -67,8 +83,8 @@ public sealed class LanNativeServer {
             if (!stopped) {
                 stopped = true;
                 foreach (LanCopyJob job in jobs.Values) job.cancelled = true;
-                listener.Stop();
-                queue.CompleteAdding();
+                try { listener.Stop(); } catch (Exception) {}
+                try { queue.CompleteAdding(); } catch (Exception) {}
             }
         }
         if (copyThread != null && Thread.CurrentThread != copyThread) copyThread.Join();
@@ -80,7 +96,11 @@ public sealed class LanNativeServer {
             try {
                 TcpClient client = listener.AcceptTcpClient();
                 ThreadPool.QueueUserWorkItem(delegate { Handle(client); });
-            } catch (SocketException) { if (!stopped) throw; }
+            } catch (SocketException) {
+                if (!stopped) throw;
+            } catch (ObjectDisposedException) {
+                if (!stopped) throw;
+            }
         }
     }
 
@@ -91,19 +111,56 @@ public sealed class LanNativeServer {
             if (value != 13) bytes.Add((byte)value);
             if (bytes.Count > 65536) throw new IOException("请求头过长");
         }
+        if (value < 0 && bytes.Count == 0) return null;
         return Encoding.ASCII.GetString(bytes.ToArray());
     }
 
-    private static void Reply(Stream output, int status, string content, string type) {
-        byte[] bytes = Encoding.UTF8.GetBytes(content);
-        byte[] head = Encoding.ASCII.GetBytes("HTTP/1.1 " + status + " Response\r\nContent-Type: " + type +
-            "\r\nContent-Length: " + bytes.Length +
-            "\r\nAccess-Control-Allow-Origin: *" +
-            "\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS" +
-            "\r\nAccess-Control-Allow-Headers: *" +
-            "\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n");
+    private bool IsOriginAllowed(string originHeader) {
+        if (string.IsNullOrEmpty(originHeader)) return false;
+        return allowedOrigins.Contains(originHeader.Trim());
+    }
+
+    private bool IsTokenValid(string provided) {
+        if (string.IsNullOrEmpty(provided) || string.IsNullOrEmpty(token)) return false;
+        byte[] a = Encoding.UTF8.GetBytes(provided.Trim());
+        byte[] b = Encoding.UTF8.GetBytes(token);
+        if (a.Length != b.Length) return false;
+        int diff = 0;
+        for (int i = 0; i < a.Length; i++) diff |= (a[i] ^ b[i]);
+        return diff == 0;
+    }
+
+    private static string GetReasonPhrase(int status) {
+        switch (status) {
+            case 200: return "OK";
+            case 204: return "No Content";
+            case 400: return "Bad Request";
+            case 403: return "Forbidden";
+            case 404: return "Not Found";
+            case 500: return "Internal Server Error";
+            default: return "Response";
+        }
+    }
+
+    private static void Reply(Stream output, int status, string content, string type, string allowOrigin) {
+        byte[] bytes = Encoding.UTF8.GetBytes(content ?? "");
+        var sb = new StringBuilder();
+        sb.Append("HTTP/1.1 ").Append(status).Append(' ').Append(GetReasonPhrase(status)).Append("\r\n");
+        sb.Append("Content-Type: ").Append(type).Append("\r\n");
+        sb.Append("Content-Length: ").Append(bytes.Length).Append("\r\n");
+        if (!string.IsNullOrEmpty(allowOrigin)) {
+            sb.Append("Access-Control-Allow-Origin: ").Append(allowOrigin).Append("\r\n");
+            sb.Append("Vary: Origin\r\n");
+            sb.Append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
+            sb.Append("Access-Control-Allow-Headers: Content-Type, X-Lan-Token\r\n");
+            sb.Append("Access-Control-Max-Age: 600\r\n");
+        }
+        sb.Append("X-Content-Type-Options: nosniff\r\n");
+        sb.Append("Cache-Control: no-store\r\n");
+        sb.Append("Connection: close\r\n\r\n");
+        byte[] head = Encoding.ASCII.GetBytes(sb.ToString());
         output.Write(head, 0, head.Length);
-        output.Write(bytes, 0, bytes.Length);
+        if (bytes.Length > 0) output.Write(bytes, 0, bytes.Length);
     }
 
     private void Handle(TcpClient client) {
@@ -111,95 +168,116 @@ public sealed class LanNativeServer {
             client.ReceiveTimeout = 120000;
             client.SendTimeout = 120000;
             Stream stream = client.GetStream();
+            string matchedOrigin = null;
             try {
-                string[] request = Line(stream).Split(' ');
+                string requestLine = Line(stream);
+                if (string.IsNullOrEmpty(requestLine)) return;
+                string[] request = requestLine.Split(' ');
                 if (request.Length < 2) return;
-                string method = request[0], path = request[1];
-                var headers = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+                string method = request[0];
+                string rawTarget = request[1];
+                int qIdx = rawTarget.IndexOf('?');
+                string path = qIdx >= 0 ? rawTarget.Substring(0, qIdx) : rawTarget;
+
+                var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 string line;
-                while ((line = Line(stream)).Length > 0) {
+                while ((line = Line(stream)) != null && line.Length > 0) {
                     int colon = line.IndexOf(':');
-                    if (colon > 0) headers[line.Substring(0, colon)] = line.Substring(colon + 1).Trim();
+                    if (colon > 0) headers[line.Substring(0, colon).Trim()] = line.Substring(colon + 1).Trim();
                 }
 
-                if (method == "OPTIONS") {
-                    Reply(stream, 204, "", "text/plain");
+                string reqOrigin = headers.ContainsKey("Origin") ? headers["Origin"] : null;
+                if (!IsOriginAllowed(reqOrigin)) {
+                    Reply(stream, 403, "{\"ok\":false,\"message\":\"Origin not allowed\"}", "application/json; charset=utf-8", null);
+                    return;
+                }
+                matchedOrigin = reqOrigin.Trim();
+
+                if (string.Equals(method, "OPTIONS", StringComparison.OrdinalIgnoreCase)) {
+                    Reply(stream, 204, "", "text/plain", matchedOrigin);
                     return;
                 }
 
-                if (path.StartsWith("/__local/", StringComparison.Ordinal)) {
-                    long length = headers.ContainsKey("Content-Length") ? long.Parse(headers["Content-Length"]) : 0;
-                    if (length > 16384) throw new IOException("本机任务参数过大");
-                    byte[] body = new byte[(int)length];
-                    ReadExactly(stream, body, body.Length);
-                    var json = new JavaScriptSerializer();
-                    object result;
-                    if (method == "GET" && path == "/__local/info") {
-                        result = new { local = true };
-                    } else if (method == "GET" && path == "/__local/tasks") {
-                        result = Snapshot();
-                    } else if (method == "POST" && (path == "/__local/select_files" || path == "/__local/select")) {
-                        var args = json.Deserialize<Dictionary<string,string>>(Encoding.UTF8.GetString(body));
-                        if (args == null) args = new Dictionary<string,string>();
-                        string target = Destination(args.ContainsKey("directory") ? args["directory"] : "/");
-                        string[] files = ShowSelectFilesDialog();
-                        int count = 0;
-                        if (files != null && files.Length > 0) {
-                            foreach (string file in files) {
-                                if (File.Exists(file)) {
-                                    Enqueue(file, Path.Combine(target, Path.GetFileName(file)));
-                                    count++;
-                                }
-                            }
-                        }
-                        result = new { ok = count > 0, count = count, cancelled = (files == null || files.Length == 0) };
-                    } else if (method == "POST" && path == "/__local/select_folder") {
-                        var args = json.Deserialize<Dictionary<string,string>>(Encoding.UTF8.GetString(body));
-                        if (args == null) args = new Dictionary<string,string>();
-                        string target = Destination(args.ContainsKey("directory") ? args["directory"] : "/");
-                        string folder = ShowSelectFolderDialog();
-                        int count = 0;
-                        if (!string.IsNullOrEmpty(folder) && Directory.Exists(folder)) {
-                            string source = Path.GetFullPath(folder);
-                            string sourcePrefix = source.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-                            string folderName = Path.GetFileName(source.TrimEnd(Path.DirectorySeparatorChar)).TrimEnd(':');
-                            string dest = Path.Combine(target, folderName);
-                            if (!dest.StartsWith(sourcePrefix, StringComparison.OrdinalIgnoreCase)) {
-                                string[] allFiles = Directory.GetFiles(source, "*", SearchOption.AllDirectories);
-                                if (Directory.GetFileSystemEntries(source).Length == 0) EnqueueDirectory(source, dest);
-                                foreach (string dir in Directory.GetDirectories(source, "*", SearchOption.AllDirectories)) {
-                                    if (Directory.GetFileSystemEntries(dir).Length == 0)
-                                        EnqueueDirectory(dir, Path.Combine(dest, dir.Substring(sourcePrefix.Length)));
-                                }
-                                foreach (string file in allFiles) {
-                                    Enqueue(file, Path.Combine(dest, file.Substring(sourcePrefix.Length)));
-                                    count++;
-                                }
-                            }
-                        }
-                        result = new { ok = count > 0, count = count, cancelled = string.IsNullOrEmpty(folder) };
-                    } else if (method == "POST" && path == "/__local/paste") {
-                        var args = json.Deserialize<Dictionary<string,string>>(Encoding.UTF8.GetString(body));
-                        if (args == null) args = new Dictionary<string,string>();
-                        string target = Destination(args.ContainsKey("directory") ? args["directory"] : "/");
-                        int count = PasteFilesFromClipboard(target);
-                        result = new { ok = count > 0, count = count };
-                    } else if (method == "POST" && path == "/__local/cancel") {
-                        var args = json.Deserialize<Dictionary<string,string>>(Encoding.UTF8.GetString(body));
-                        LanCopyJob job;
-                        if (args != null && args.ContainsKey("id") && jobs.TryGetValue(args["id"], out job)) job.cancelled = true;
-                        result = new { ok = true };
-                    } else if (method == "POST" && path == "/__local/shutdown") {
-                        Stop(); result = new { ok = true };
-                    } else {
-                        result = new { ok = false, message = "未识别接口" };
+                string reqToken = headers.ContainsKey("X-Lan-Token") ? headers["X-Lan-Token"] : null;
+                if (!IsTokenValid(reqToken)) {
+                    Reply(stream, 403, "{\"ok\":false,\"message\":\"Invalid token\"}", "application/json; charset=utf-8", matchedOrigin);
+                    return;
+                }
+
+                if (!path.StartsWith("/__local/", StringComparison.Ordinal)) {
+                    Reply(stream, 404, "{\"ok\":false,\"message\":\"Not found\"}", "application/json; charset=utf-8", matchedOrigin);
+                    return;
+                }
+
+                long length = 0;
+                if (headers.ContainsKey("Content-Length")) {
+                    if (!long.TryParse(headers["Content-Length"], out length) || length < 0 || length > 16384) {
+                        Reply(stream, 400, "{\"ok\":false,\"message\":\"Invalid content length\"}", "application/json; charset=utf-8", matchedOrigin);
+                        return;
                     }
-                    Reply(stream, 200, json.Serialize(result), "application/json; charset=utf-8");
-                } else Proxy(stream, method, path, headers);
+                }
+                byte[] body = new byte[(int)length];
+                if (length > 0) ReadExactly(stream, body, body.Length);
+
+                var json = new JavaScriptSerializer();
+                object result;
+                if (method == "GET" && path == "/__local/info") {
+                    result = new { local = true };
+                } else if (method == "GET" && path == "/__local/tasks") {
+                    result = Snapshot();
+                } else if (method == "POST" && (path == "/__local/select_files" || path == "/__local/select")) {
+                    var args = ParseJsonDict(json, body);
+                    string target = Destination(args.ContainsKey("directory") ? args["directory"] : "/");
+                    string[] files = ShowSelectFilesDialog();
+                    int count = 0;
+                    if (files != null && files.Length > 0) {
+                        foreach (string file in files) {
+                            if (File.Exists(file)) {
+                                Enqueue(file, Path.Combine(target, Path.GetFileName(file)));
+                                count++;
+                            }
+                        }
+                    }
+                    result = new { ok = count > 0, count = count, cancelled = (files == null || files.Length == 0) };
+                } else if (method == "POST" && path == "/__local/select_folder") {
+                    var args = ParseJsonDict(json, body);
+                    string target = Destination(args.ContainsKey("directory") ? args["directory"] : "/");
+                    string folder = ShowSelectFolderDialog();
+                    int count = 0;
+                    if (!string.IsNullOrEmpty(folder) && Directory.Exists(folder)) {
+                        count = EnqueueDirectoryRecursive(folder, target);
+                    }
+                    result = new { ok = count > 0, count = count, cancelled = string.IsNullOrEmpty(folder) };
+                } else if (method == "POST" && path == "/__local/paste") {
+                    var args = ParseJsonDict(json, body);
+                    string target = Destination(args.ContainsKey("directory") ? args["directory"] : "/");
+                    int count = PasteFilesFromClipboard(target);
+                    result = new { ok = count > 0, count = count };
+                } else if (method == "POST" && path == "/__local/cancel") {
+                    var args = ParseJsonDict(json, body);
+                    LanCopyJob job;
+                    if (args.ContainsKey("id") && jobs.TryGetValue(args["id"], out job)) job.cancelled = true;
+                    result = new { ok = true };
+                } else if (method == "POST" && path == "/__local/shutdown") {
+                    Stop();
+                    result = new { ok = true };
+                } else {
+                    Reply(stream, 404, "{\"ok\":false,\"message\":\"未识别接口\"}", "application/json; charset=utf-8", matchedOrigin);
+                    return;
+                }
+                Reply(stream, 200, json.Serialize(result), "application/json; charset=utf-8", matchedOrigin);
             } catch (Exception error) {
-                try { Reply(stream, 500, error.Message, "text/plain; charset=utf-8"); } catch (IOException) {}
+                try {
+                    Reply(stream, 500, error.Message, "text/plain; charset=utf-8", matchedOrigin);
+                } catch (IOException) {}
             }
         }
+    }
+
+    private static Dictionary<string, string> ParseJsonDict(JavaScriptSerializer json, byte[] body) {
+        if (body == null || body.Length == 0) return new Dictionary<string, string>();
+        var dict = json.Deserialize<Dictionary<string, string>>(Encoding.UTF8.GetString(body));
+        return dict != null ? dict : new Dictionary<string, string>();
     }
 
     private string[] ShowSelectFilesDialog() {
@@ -253,20 +331,75 @@ public sealed class LanNativeServer {
     }
 
     private object Snapshot() {
-        var result = new List<object>();
-        foreach (LanCopyJob j in jobs.Values) result.Add(new {
-            j.id, j.filename, j.status, j.errorMessage,
-            j.totalBytes, j.uploadedBytes, j.isDirectory
-        });
-        return new { tasks = result };
+        var list = new List<object>();
+        foreach (LanCopyJob j in jobs.Values) {
+            list.Add(new {
+                j.id, j.filename, j.status, j.errorMessage,
+                j.totalBytes, j.uploadedBytes, j.isDirectory
+            });
+        }
+        return new { tasks = list };
     }
 
+    /** 规范化前端传入的逻辑目录路径（不做 URI 解码，避免 %/# 被误解析） */
     private string Destination(string directory) {
-        string relative = Uri.UnescapeDataString(directory).Replace('/', Path.DirectorySeparatorChar).TrimStart(Path.DirectorySeparatorChar);
-        string target = Path.GetFullPath(Path.Combine(shared, relative));
-        if (!target.Equals(shared, StringComparison.OrdinalIgnoreCase) && !target.StartsWith(shared.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+        if (string.IsNullOrEmpty(directory)) return shared;
+        string normalized = directory.Replace('/', Path.DirectorySeparatorChar).TrimStart(Path.DirectorySeparatorChar);
+        if (normalized.IndexOf(':') >= 0) throw new IOException("非法目标路径");
+        string[] segments = normalized.Split(new char[] { Path.DirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries);
+        foreach (string seg in segments) {
+            if (seg == "..") throw new IOException("目标目录不在共享根目录内");
+        }
+        string combined = segments.Length == 0 ? shared : Path.Combine(shared, string.Join(Path.DirectorySeparatorChar.ToString(), segments));
+        string target = Path.GetFullPath(combined);
+        string sharedPrefix = shared.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        if (!target.Equals(shared, StringComparison.OrdinalIgnoreCase) &&
+            !target.StartsWith(sharedPrefix, StringComparison.OrdinalIgnoreCase)) {
             throw new IOException("目标目录不在共享根目录内");
+        }
         return target;
+    }
+
+    /** 安全递归入队目录内容，防止单个无权限子目录阻断整个文件夹复制 */
+    private int EnqueueDirectoryRecursive(string folder, string target) {
+        string source = Path.GetFullPath(folder);
+        string sourcePrefix = source.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        string folderName = Path.GetFileName(source.TrimEnd(Path.DirectorySeparatorChar)).TrimEnd(':');
+        if (string.IsNullOrEmpty(folderName)) return 0;
+        string dest = Path.Combine(target, folderName);
+        string destFull = Path.GetFullPath(dest);
+        if (destFull.StartsWith(sourcePrefix, StringComparison.OrdinalIgnoreCase)) return 0;
+
+        int fileCount = 0;
+        var pendingDirs = new Stack<string>();
+        pendingDirs.Push(source);
+        while (pendingDirs.Count > 0) {
+            string currentDir = pendingDirs.Pop();
+            string relDir = currentDir.Length <= sourcePrefix.Length ? "" : currentDir.Substring(sourcePrefix.Length);
+            string targetDir = string.IsNullOrEmpty(relDir) ? destFull : Path.Combine(destFull, relDir);
+            string[] entries;
+            try {
+                entries = Directory.GetFileSystemEntries(currentDir);
+            } catch (Exception) {
+                continue;
+            }
+            if (entries.Length == 0) {
+                EnqueueDirectory(currentDir, targetDir);
+                continue;
+            }
+            foreach (string entry in entries) {
+                try {
+                    if (Directory.Exists(entry)) {
+                        pendingDirs.Push(entry);
+                    } else if (File.Exists(entry)) {
+                        string relFile = entry.Substring(sourcePrefix.Length);
+                        Enqueue(entry, Path.Combine(destFull, relFile));
+                        fileCount++;
+                    }
+                } catch (Exception) {}
+            }
+        }
+        return fileCount;
     }
 
     /** 在独立 STA 线程中读取系统剪贴板文件路径列表 (CF_HDROP) */
@@ -280,21 +413,9 @@ public sealed class LanNativeServer {
                 foreach (string item in dropList) {
                     if (string.IsNullOrEmpty(item)) continue;
                     if (Directory.Exists(item)) {
-                        string source = Path.GetFullPath(item);
-                        string sourcePrefix = source.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-                        string folderName = Path.GetFileName(source.TrimEnd(Path.DirectorySeparatorChar)).TrimEnd(':');
-                        string dest = Path.Combine(target, folderName);
-                        if (dest.StartsWith(sourcePrefix, StringComparison.OrdinalIgnoreCase)) continue;
-                        string[] allFiles = Directory.GetFiles(source, "*", SearchOption.AllDirectories);
-                        if (Directory.GetFileSystemEntries(source).Length == 0) EnqueueDirectory(source, dest);
-                        foreach (string dir in Directory.GetDirectories(source, "*", SearchOption.AllDirectories)) {
-                            if (Directory.GetFileSystemEntries(dir).Length == 0)
-                                EnqueueDirectory(dir, Path.Combine(dest, dir.Substring(sourcePrefix.Length)));
-                        }
-                        foreach (string file in allFiles) {
-                            Enqueue(file, Path.Combine(dest, file.Substring(sourcePrefix.Length)));
-                        }
-                        count++;
+                        int added = EnqueueDirectoryRecursive(item, target);
+                        if (added > 0) count++;
+                        else count++;
                     } else if (File.Exists(item)) {
                         Enqueue(item, Path.Combine(target, Path.GetFileName(item)));
                         count++;
@@ -309,15 +430,45 @@ public sealed class LanNativeServer {
         return count;
     }
 
+    private void MarkJobFinished(LanCopyJob job, string status) {
+        job.status = status;
+        job.finishedTicks = DateTime.UtcNow.Ticks;
+        finishedOrder.Enqueue(job.id);
+        TrimFinishedJobs();
+    }
+
+    private void TrimFinishedJobs() {
+        while (finishedOrder.Count > MaxHistoryJobs) {
+            string oldId;
+            if (!finishedOrder.TryDequeue(out oldId)) break;
+            LanCopyJob oldJob;
+            if (jobs.TryGetValue(oldId, out oldJob)) {
+                if (oldJob.status == "completed" || oldJob.status == "cancelled" || oldJob.status == "error") {
+                    jobs.TryRemove(oldId, out oldJob);
+                }
+            }
+        }
+    }
+
     internal LanCopyJob Enqueue(string source, string destination) {
-        var job = new LanCopyJob { source = source, destination = destination, filename = Path.GetFileName(source), totalBytes = new FileInfo(source).Length };
+        var job = new LanCopyJob {
+            source = source,
+            destination = destination,
+            filename = Path.GetFileName(source),
+            totalBytes = new FileInfo(source).Length
+        };
         jobs[job.id] = job;
         queue.Add(job);
         return job;
     }
 
     internal LanCopyJob EnqueueDirectory(string source, string destination) {
-        var job = new LanCopyJob { source = source, destination = destination, filename = Path.GetFileName(source.TrimEnd(Path.DirectorySeparatorChar)).TrimEnd(':'), isDirectory = true };
+        var job = new LanCopyJob {
+            source = source,
+            destination = destination,
+            filename = Path.GetFileName(source.TrimEnd(Path.DirectorySeparatorChar)).TrimEnd(':'),
+            isDirectory = true
+        };
         jobs[job.id] = job;
         queue.Add(job);
         return job;
@@ -327,16 +478,30 @@ public sealed class LanNativeServer {
         foreach (LanCopyJob job in queue.GetConsumingEnumerable()) Copy(job);
     }
 
+    private static string FindNonConflictingPath(string destination) {
+        string dir = Path.GetDirectoryName(destination);
+        string nameOnly = Path.GetFileNameWithoutExtension(destination);
+        string ext = Path.GetExtension(destination);
+        int idx = 1;
+        string candidate;
+        do {
+            candidate = Path.Combine(dir, String.Format("{0} ({1}){2}", nameOnly, idx++, ext));
+        } while (File.Exists(candidate) || Directory.Exists(candidate));
+        return candidate;
+    }
+
     private void Copy(LanCopyJob job) {
         string temporary = job.destination + ".lan-part-" + job.id;
         try {
             if (job.cancelled) throw new OperationCanceledException();
             if (job.isDirectory) {
                 if (!Path.GetFullPath(job.source).Equals(Path.GetFullPath(job.destination), StringComparison.OrdinalIgnoreCase)) {
-                    if (File.Exists(job.destination) || Directory.Exists(job.destination)) throw new IOException("目标目录已有同名目录");
-                    Directory.CreateDirectory(job.destination);
+                    if (!Directory.Exists(job.destination)) {
+                        if (File.Exists(job.destination)) throw new IOException("目标路径已有同名文件");
+                        Directory.CreateDirectory(job.destination);
+                    }
                 }
-                job.status = "completed";
+                MarkJobFinished(job, "completed");
                 return;
             }
             var before = new FileInfo(job.source);
@@ -350,21 +515,13 @@ public sealed class LanNativeServer {
                         try {
                             if (IsSameFileFast(job.source, job.destination, size)) {
                                 job.uploadedBytes = size;
-                                job.status = "completed";
+                                MarkJobFinished(job, "completed");
                                 return;
                             }
                         } catch (Exception) {}
                     }
-                    string dir = Path.GetDirectoryName(job.destination);
-                    string nameOnly = Path.GetFileNameWithoutExtension(job.destination);
-                    string ext = Path.GetExtension(job.destination);
-                    int idx = 1;
-                    string candidate;
-                    do {
-                        candidate = Path.Combine(dir, String.Format("{0} ({1}){2}", nameOnly, idx++, ext));
-                    } while (File.Exists(candidate) || Directory.Exists(candidate));
-                    job.destination = candidate;
-                    job.filename = Path.GetFileName(candidate);
+                    job.destination = FindNonConflictingPath(job.destination);
+                    job.filename = Path.GetFileName(job.destination);
                 }
                 Directory.CreateDirectory(Path.GetDirectoryName(job.destination));
                 job.status = "running";
@@ -374,26 +531,35 @@ public sealed class LanNativeServer {
                     return job.cancelled ? 1 : 0;
                 };
                 if (!CopyFileEx(job.source, temporary, progress, IntPtr.Zero, ref cancel, 1)) {
+                    GC.KeepAlive(progress);
                     if (job.cancelled) throw new OperationCanceledException();
                     throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
                 }
+                GC.KeepAlive(progress);
             }
             if (job.cancelled) throw new OperationCanceledException();
             if (!same) {
-                if (File.Exists(job.destination)) File.Delete(job.destination);
+                /* 绝不删除已有目标文件；若复制期间出现并发同名冲突则自动顺延重命名 */
+                if (File.Exists(job.destination) || Directory.Exists(job.destination)) {
+                    job.destination = FindNonConflictingPath(job.destination);
+                    job.filename = Path.GetFileName(job.destination);
+                }
                 File.Move(temporary, job.destination);
             }
             job.uploadedBytes = size;
-            job.status = "completed";
-        } catch (OperationCanceledException) { job.status = "cancelled"; }
-        catch (Exception error) { job.errorMessage = error.Message; job.status = "error"; }
-        finally {
+            MarkJobFinished(job, "completed");
+        } catch (OperationCanceledException) {
+            MarkJobFinished(job, "cancelled");
+        } catch (Exception error) {
+            job.errorMessage = error.Message;
+            MarkJobFinished(job, "error");
+        } finally {
             try { if (File.Exists(temporary)) File.Delete(temporary); }
             catch (Exception) {}
         }
     }
 
-    /** 极速切片指纹比对：首尾 64KB + 四分位稀疏采样 (0.001 秒完成判定，绝不读取 4GB) */
+    /** 极速切片指纹比对：首尾 64KB + (>32MB) 四分位稀疏采样 / (<=32MB) 全量 SHA-256 */
     private static bool IsSameFileFast(string path1, string path2, long size) {
         if (size == 0) return true;
         using (var f1 = new FileStream(path1, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
@@ -402,13 +568,11 @@ public sealed class LanNativeServer {
             byte[] b1 = new byte[headSize];
             byte[] b2 = new byte[headSize];
 
-            // 1. 首部 64KB 比对
             int r1 = f1.Read(b1, 0, headSize);
             int r2 = f2.Read(b2, 0, headSize);
             if (r1 != r2) return false;
             for (int i = 0; i < r1; i++) if (b1[i] != b2[i]) return false;
 
-            // 2. 尾部 64KB 比对
             if (size > headSize) {
                 int tailSize = (int)Math.Min(65536L, size - headSize);
                 f1.Seek(-tailSize, SeekOrigin.End);
@@ -419,21 +583,20 @@ public sealed class LanNativeServer {
                 for (int i = 0; i < r1; i++) if (b1[i] != b2[i]) return false;
             }
 
-            // 3. 超大文件 (> 32MB) 四分位点稀疏采样
             if (size > 32 * 1024 * 1024) {
                 long[] offsets = new long[] { size / 4, size / 2, (size * 3) / 4 };
                 foreach (long off in offsets) {
                     f1.Seek(off, SeekOrigin.Begin);
                     f2.Seek(off, SeekOrigin.Begin);
-                    r1 = f1.Read(b1, 0, Math.Min(65536, (int)(size - off)));
-                    r2 = f2.Read(b2, 0, Math.Min(65536, (int)(size - off)));
+                    int want = (int)Math.Min(65536L, size - off);
+                    r1 = f1.Read(b1, 0, want);
+                    r2 = f2.Read(b2, 0, want);
                     if (r1 != r2) return false;
                     for (int i = 0; i < r1; i++) if (b1[i] != b2[i]) return false;
                 }
                 return true;
             }
 
-            // 4. 小文件 (<= 32MB) 全量 SHA-256
             f1.Seek(0, SeekOrigin.Begin);
             f2.Seek(0, SeekOrigin.Begin);
             using (var sha = SHA256.Create()) {
@@ -451,108 +614,6 @@ public sealed class LanNativeServer {
             int count = input.Read(buffer, offset, length - offset);
             if (count == 0) throw new EndOfStreamException();
             offset += count;
-        }
-    }
-
-    private void Proxy(Stream client, string method, string path, Dictionary<string,string> headers) {
-        var request = (HttpWebRequest)WebRequest.Create(backend + path);
-        request.Proxy = null;
-        request.Method = method;
-        request.AllowAutoRedirect = false;
-        request.KeepAlive = false;
-        foreach (var pair in headers) {
-            if (string.Equals(pair.Key, "Host", StringComparison.OrdinalIgnoreCase)) continue;
-            if (string.Equals(pair.Key, "Content-Length", StringComparison.OrdinalIgnoreCase)) {
-                request.ContentLength = long.Parse(pair.Value);
-            } else if (string.Equals(pair.Key, "Content-Type", StringComparison.OrdinalIgnoreCase)) {
-                request.ContentType = pair.Value;
-            } else if (string.Equals(pair.Key, "User-Agent", StringComparison.OrdinalIgnoreCase)) {
-                request.UserAgent = pair.Value;
-            } else if (string.Equals(pair.Key, "Accept", StringComparison.OrdinalIgnoreCase)) {
-                request.Accept = pair.Value;
-            } else if (string.Equals(pair.Key, "Referer", StringComparison.OrdinalIgnoreCase)) {
-                request.Referer = pair.Value;
-            } else if (string.Equals(pair.Key, "Range", StringComparison.OrdinalIgnoreCase)) {
-                string rangeVal = pair.Value.Trim();
-                if (rangeVal.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase)) {
-                    string rangeSpec = rangeVal.Substring(6).Trim();
-                    string[] parts = rangeSpec.Split('-');
-                    if (parts.Length == 2) {
-                        long fromVal, toVal;
-                        bool hasFrom = long.TryParse(parts[0].Trim(), out fromVal);
-                        bool hasTo = long.TryParse(parts[1].Trim(), out toVal);
-                        if (hasFrom && hasTo) {
-                            request.AddRange(fromVal, toVal);
-                        } else if (hasFrom) {
-                            request.AddRange(fromVal);
-                        } else if (hasTo) {
-                            request.AddRange(-toVal);
-                        }
-                    }
-                }
-            } else if (string.Equals(pair.Key, "If-Modified-Since", StringComparison.OrdinalIgnoreCase)) {
-                DateTime dt;
-                if (DateTime.TryParse(pair.Value, out dt)) request.IfModifiedSince = dt;
-            } else {
-                try { request.Headers.Set(pair.Key, pair.Value); } catch (Exception) {}
-            }
-        }
-        if (request.ContentLength > 0 || string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase) || string.Equals(method, "PUT", StringComparison.OrdinalIgnoreCase) || string.Equals(method, "PATCH", StringComparison.OrdinalIgnoreCase)) {
-            using (Stream reqStream = request.GetRequestStream()) {
-                byte[] buf = new byte[65536];
-                long remaining = request.ContentLength;
-                while (remaining > 0) {
-                    int read = client.Read(buf, 0, (int)Math.Min(buf.Length, remaining));
-                    if (read <= 0) break;
-                    reqStream.Write(buf, 0, read);
-                    remaining -= read;
-                }
-            }
-        }
-        try {
-            using (var response = (HttpWebResponse)request.GetResponse()) {
-                SendProxyResponse(client, response);
-            }
-        } catch (WebException wex) {
-            HttpWebResponse errResp = wex.Response as HttpWebResponse;
-            if (errResp != null) {
-                using (errResp) { SendProxyResponse(client, errResp); }
-            } else {
-                Reply(client, 502, "Bad Gateway: " + wex.Message, "text/plain; charset=utf-8");
-            }
-        }
-    }
-
-    private static void SendProxyResponse(Stream client, HttpWebResponse response) {
-        var sb = new StringBuilder();
-        sb.Append("HTTP/1.1 ").Append((int)response.StatusCode).Append(' ').Append(response.StatusDescription).Append("\r\n");
-        bool hasCors = false;
-        bool hasConnection = false;
-        foreach (string key in response.Headers.AllKeys) {
-            if (string.Equals(key, "Access-Control-Allow-Origin", StringComparison.OrdinalIgnoreCase)) hasCors = true;
-            if (string.Equals(key, "Connection", StringComparison.OrdinalIgnoreCase)) {
-                hasConnection = true;
-                sb.Append("Connection: close\r\n");
-            } else {
-                sb.Append(key).Append(": ").Append(response.Headers[key]).Append("\r\n");
-            }
-        }
-        if (!hasCors) {
-            sb.Append("Access-Control-Allow-Origin: *\r\n");
-            sb.Append("Access-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges, Content-Type\r\n");
-        }
-        if (!hasConnection) {
-            sb.Append("Connection: close\r\n");
-        }
-        sb.Append("\r\n");
-        byte[] headBytes = Encoding.UTF8.GetBytes(sb.ToString());
-        client.Write(headBytes, 0, headBytes.Length);
-        using (Stream respStream = response.GetResponseStream()) {
-            byte[] buf = new byte[65536];
-            int read;
-            while ((read = respStream.Read(buf, 0, buf.Length)) > 0) {
-                client.Write(buf, 0, read);
-            }
         }
     }
 }

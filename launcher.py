@@ -16,6 +16,8 @@ import subprocess
 import socket
 import ipaddress
 import json
+import html
+import secrets
 import time
 import signal
 import webbrowser
@@ -278,7 +280,10 @@ def generate_guide_html(primary_url: str, all_urls: list, shared_path: Path, out
     svg_code = matrix_to_svg(matrix)
     backup_urls_html = ""
     if len(all_urls) > 1:
-        backup_items = "".join([f'<li style="margin-bottom:4px;"><a href="{u}" target="_blank" style="color:#2563eb;text-decoration:none;">{u}</a></li>' for u in all_urls[1:]])
+        backup_items = "".join([
+            f'<li style="margin-bottom:4px;"><a href="{html.escape(u, quote=True)}" target="_blank" style="color:#2563eb;text-decoration:none;">{html.escape(u)}</a></li>'
+            for u in all_urls[1:]
+        ])
         backup_urls_html = f"""
         <div class="info-item" style="margin-top:12px;">
             <div class="info-title">🌐 其他备用访问地址：</div>
@@ -287,6 +292,9 @@ def generate_guide_html(primary_url: str, all_urls: list, shared_path: Path, out
             </ul>
         </div>
         """
+
+    escaped_primary_url = html.escape(primary_url)
+    escaped_shared_path = html.escape(str(shared_path))
 
     html_content = f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -410,7 +418,7 @@ def generate_guide_html(primary_url: str, all_urls: list, shared_path: Path, out
         </div>
 
         <div class="url-box">
-            <span class="url-text" id="targetUrl">{primary_url}</span>
+            <span class="url-text" id="targetUrl">{escaped_primary_url}</span>
             <button class="copy-btn" onclick="copyLink()">复制链接</button>
         </div>
 
@@ -421,7 +429,7 @@ def generate_guide_html(primary_url: str, all_urls: list, shared_path: Path, out
             </div>
             <div class="info-item">
                 <div class="info-title">📂 电脑当前共享目录：</div>
-                <div class="code-inline">{str(shared_path)}</div>
+                <div class="code-inline">{escaped_shared_path}</div>
             </div>
             <div class="info-item">
                 <div class="info-title">⚡ 极速全功能特性：</div>
@@ -446,17 +454,24 @@ def generate_guide_html(primary_url: str, all_urls: list, shared_path: Path, out
 
         function copyLink() {{
             const text = document.getElementById("targetUrl").innerText;
-            navigator.clipboard.writeText(text).then(() => {{
-                alert("已复制链接到剪贴板！可以直接微信/QQ发给好友或在手机输入。");
-            }}).catch(() => {{
-                const input = document.createElement("input");
+            const fallbackCopy = () => {{
+                const input = document.createElement("textarea");
                 input.value = text;
+                input.style.position = "fixed";
+                input.style.opacity = "0";
                 document.body.appendChild(input);
                 input.select();
                 document.execCommand("copy");
                 document.body.removeChild(input);
                 alert("已复制链接到剪贴板！");
-            }});
+            }};
+            if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {{
+                navigator.clipboard.writeText(text).then(() => {{
+                    alert("已复制链接到剪贴板！可以直接微信/QQ发给好友或在手机输入。");
+                }}).catch(fallbackCopy);
+            }} else {{
+                fallbackCopy();
+            }}
         }}
     </script>
 </body>
@@ -507,11 +522,11 @@ def setup_firewall():
         print("  [!] 核心引擎规则添加可能有告警。")
 
     cmd_del_port = 'netsh advfirewall firewall delete rule name="LAN-Fast-Share-Port-5000"'
-    cmd_add_port = 'netsh advfirewall firewall add rule name="LAN-Fast-Share-Port-5000" dir=in action=allow protocol=TCP localport=5000 enable=yes profile=any description="局域网极速快传默认TCP端口"'
+    cmd_add_port = 'netsh advfirewall firewall add rule name="LAN-Fast-Share-Port-5000" dir=in action=allow protocol=TCP localport=5000-5050 enable=yes profile=any description="局域网极速快传TCP端口段(含自动顺延)"'
     subprocess.run(cmd_del_port, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     r2 = subprocess.run(cmd_add_port, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if r2.returncode == 0:
-        print("  [+] TCP 端口 5000 入站规则添加成功！")
+        print("  [+] TCP 端口 5000-5050 入站规则添加成功！")
     else:
         print("  [!] 端口规则添加可能有告警。")
 
@@ -636,11 +651,21 @@ def main():
         print(f"[*] 默认端口 {DEFAULT_PORT} 已被占用，已自动顺延至可用端口: {port}")
 
     helper_port = find_available_port(port + 50)
+    local_token = secrets.token_hex(16)
     local_url = f"http://127.0.0.1:{helper_port}"
     primary_url = f"http://{primary_ip}:{port}"
     all_urls = [f"http://{item['ip']}:{port}" for item in lan_ips]
+    interfaces = [
+        {
+            "name": item['name'],
+            "ip": item['ip'],
+            "url": f"http://{item['ip']}:{port}",
+            "is_primary": bool(item.get('is_primary', False))
+        }
+        for item in lan_ips
+    ]
 
-    # 动态写入 Web 资产 server-info.json，供前端自动纠正 127.0.0.1 回环为真实局域网物理 IP
+    # 动态写入 Web 资产 server-info.json，供前端纠正回环 IP、多网卡切换及本机辅助鉴权
     try:
         server_info = {
             "primary_ip": primary_ip,
@@ -648,7 +673,9 @@ def main():
             "helper_port": helper_port,
             "primary_url": primary_url,
             "local_url": local_url,
-            "all_urls": all_urls
+            "local_token": local_token,
+            "all_urls": all_urls,
+            "interfaces": interfaces
         }
         (WEB_DIR / "server-info.json").write_text(json.dumps(server_info, indent=2), encoding="utf-8")
     except Exception:
@@ -714,9 +741,10 @@ def main():
             'powershell', '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass',
             '-File', str(SCRIPT_DIR / 'native-helper.ps1'),
             '-SharedDir', str(shared_dir), '-DufsPort', str(port),
-            '-Port', str(helper_port), '-OwnerProcessId', str(os.getpid())
+            '-Port', str(helper_port), '-OwnerProcessId', str(os.getpid()),
+            '-Token', local_token
         ], creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        print(f"[本机极速辅助]: {local_url} (已在后台就绪)")
+        print(f"[本机极速辅助]: {local_url} (已启用 Origin+Token 鉴权)")
     except OSError as error:
         print(f"[提示] 本机复制入口启动失败：{error}，仍可使用网络上传")
 
@@ -724,8 +752,10 @@ def main():
         if helper is not None and helper.poll() is None:
             try:
                 import urllib.request
-                request = urllib.request.Request(local_url + '/__local/shutdown', data=b'', method='POST',
-                                                 headers={'Origin': local_url})
+                request = urllib.request.Request(
+                    local_url + '/__local/shutdown', data=b'', method='POST',
+                    headers={'Origin': local_url, 'X-Lan-Token': local_token}
+                )
                 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
                 with opener.open(request, timeout=10) as response:
                     response.read()

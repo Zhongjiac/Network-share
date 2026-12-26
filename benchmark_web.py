@@ -12,8 +12,11 @@ LAN Fast Share - 现代化前端与底层传输协议自动化闭环实测
 import sys
 import os
 import time
+import base64
 import hashlib
 import json
+import re
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from benchmark_test import test_server
@@ -50,7 +53,7 @@ def main():
         # -------------------------------------------------------------
         # 测试 1: GET / HTML 与模板变量注入校验
         # -------------------------------------------------------------
-        print("\n[测试 1/5] 验证 HTML 页面渲染与模板变量注入...")
+        print("\n[测试 1/8] 验证 HTML 页面渲染与模板变量注入...")
         with urllib.request.urlopen(f"{base_url}/", timeout=5) as resp:
             html = resp.read().decode('utf-8')
             code = resp.getcode()
@@ -60,28 +63,44 @@ def main():
             assert "__INDEX_DATA__" not in html, "未替换 __INDEX_DATA__"
             print("  [+] HTML 返回正常，模板变量替换成功")
 
-        # 提取 Assets Prefix
-        import re
+        # 提取 Assets Prefix 并校验首屏 DUFS_INDEX_DATA Base64 可正确解码
         m = re.search(r'href="(/__dufs_[^/]+__/)style\.css(?:\?[^"]*)?"', html)
         assert m, "未能从 HTML 提取到静态资源前缀"
         assets_prefix = m.group(1)
         print(f"  [+] 检测到静态资源前缀: {assets_prefix}")
 
-        # 请求 style.css 和 app.js
+        m_idx = re.search(r'const __RAW_INDEX__ = "([^"]+)";', html)
+        assert m_idx, "未找到首屏注入数据 __RAW_INDEX__"
+        index_obj = json.loads(base64.b64decode(m_idx.group(1)).decode('utf-8'))
+        assert "paths" in index_obj and "href" in index_obj, "首屏注入 JSON 字段不完整"
+        print("  [+] 首屏 DUFS_INDEX_DATA Base64 解码验证通过")
+
+        # 请求 style.css、qrcode.min.js 和 app.js，并确认 app.js 无重复二维码引擎及硬编码私人 IP
         with urllib.request.urlopen(f"{base_url}{assets_prefix}style.css", timeout=5) as resp:
             assert resp.getcode() == 200
             assert "LAN Fast Share" in resp.read().decode('utf-8')
             print("  [+] 静态样式表 style.css 加载正常 (HTTP 200)")
 
+        with urllib.request.urlopen(f"{base_url}{assets_prefix}qrcode.min.js", timeout=5) as resp:
+            assert resp.getcode() == 200
+            assert "LanQRCode" in resp.read().decode('utf-8')
+            print("  [+] 独立二维码引擎 qrcode.min.js 加载正常 (HTTP 200)")
+
         with urllib.request.urlopen(f"{base_url}{assets_prefix}app.js", timeout=5) as resp:
             assert resp.getcode() == 200
-            assert "TransferManager" in resp.read().decode('utf-8')
-            print("  [+] 核心脚本 app.js 加载正常 (HTTP 200)")
+            app_js = resp.read().decode('utf-8')
+            assert "TransferManager" in app_js
+            assert "QRPolynomial" not in app_js, "app.js 不应保留重复内嵌的二维码算法引擎"
+            assert "192.168.3.49" not in app_js, "app.js 不应包含硬编码私人回退 IP"
+            assert "window.DUFS_INDEX_DATA" in app_js, "app.js 应读取 DUFS_INDEX_DATA"
+            assert "verifyResumePrefix" in app_js, "app.js 应包含断点续传前缀指纹校验"
+            assert "SharedClipboard" in app_js, "app.js 应包含跨设备共享快贴板"
+            print("  [+] 核心脚本 app.js 关键加固与升级项检查通过 (HTTP 200)")
 
         # -------------------------------------------------------------
         # 测试 2: GET /?json 目录接口校验
         # -------------------------------------------------------------
-        print("\n[测试 2/5] 验证目录 JSON 数据接口 (/ ?json)...")
+        print("\n[测试 2/8] 验证目录 JSON 数据接口 (/?json)...")
         with urllib.request.urlopen(f"{base_url}/?json", timeout=5) as resp:
             assert resp.getcode() == 200
             data = json.loads(resp.read().decode('utf-8'))
@@ -91,9 +110,9 @@ def main():
             print(f"  [+] JSON 接口响应正常，当前根目录项目数: {len(data['paths'])}")
 
         # -------------------------------------------------------------
-        # 测试 3: 20MB 大文件断点续传上传实测 (PUT 前10MB -> HEAD -> PATCH 后10MB)
+        # 测试 3: 20MB 大文件断点续传上传实测 (PUT 前10MB -> HEAD -> PATCH append 后10MB)
         # -------------------------------------------------------------
-        print("\n[测试 3/5] 验证 20MB 大文件断点续传上传 (PUT + HEAD + PATCH append)...")
+        print("\n[测试 3/8] 验证 20MB 大文件断点续传上传 (PUT + HEAD + PATCH append)...")
         # 生成 20MB 确定性模式数据
         pattern = b"0123456789ABCDEF_LAN_FAST_SHARE_" * 32  # 1024 字节
         full_20mb = pattern * (20 * 1024)  # 20MB
@@ -158,7 +177,7 @@ def main():
         # -------------------------------------------------------------
         # 测试 4: 20MB 大文件断点续传下载实测 (前10MB -> Range: bytes=10485760- 后10MB)
         # -------------------------------------------------------------
-        print("\n[测试 4/5] 验证 20MB 大文件断点续传下载 (流式分块 + Range 恢复)...")
+        print("\n[测试 4/8] 验证 20MB 大文件断点续传下载 (流式分块 + Range 恢复)...")
         # 1. 下载前 10MB
         t_dl_start = time.perf_counter()
         req_dl1 = urllib.request.Request(file_url, headers={"Range": f"bytes=0-{half_len - 1}"})
@@ -187,7 +206,7 @@ def main():
         # -------------------------------------------------------------
         # 测试 5: MKCOL 目录创建与 DELETE 批量清理
         # -------------------------------------------------------------
-        print("\n[测试 5/5] 验证 MKCOL 文件夹创建与 DELETE 清理...")
+        print("\n[测试 5/8] 验证 MKCOL 文件夹创建与 DELETE 清理...")
         folder_url = f"{base_url}/test_bench_folder"
         req_mkcol = urllib.request.Request(folder_url, method="MKCOL")
         with urllib.request.urlopen(req_mkcol, timeout=5) as resp:
@@ -205,8 +224,61 @@ def main():
             assert resp.getcode() in (200, 204)
             print("  [+] DELETE 测试文件夹清理成功")
 
+        # -------------------------------------------------------------
+        # 测试 6: 特殊字符路径 (#/%/空格/中文) 编码存取与 Range 校验
+        # -------------------------------------------------------------
+        print("\n[测试 6/8] 验证特殊字符路径 (#/%/空格/中文) 编码存取...")
+        special_dir = "测试 目录#1%2"
+        special_file = "报告#final%20'v1'.txt"
+        special_dir_url = f"{base_url}/{urllib.parse.quote(special_dir, safe='')}"
+        special_file_url = f"{special_dir_url}/{urllib.parse.quote(special_file, safe='')}"
+        sample_payload = b"SPECIAL_PATH_PAYLOAD_" * 100
+
+        with urllib.request.urlopen(urllib.request.Request(special_dir_url, method="MKCOL"), timeout=5) as resp:
+            assert resp.getcode() in (200, 201)
+        with urllib.request.urlopen(urllib.request.Request(special_file_url, data=sample_payload, method="PUT"), timeout=5) as resp:
+            assert resp.getcode() in (200, 201)
+        with urllib.request.urlopen(f"{special_dir_url}/?json", timeout=5) as resp:
+            s_data = json.loads(resp.read().decode('utf-8'))
+            assert any(p["name"] == special_file for p in s_data["paths"]), "特殊字符目录列表未找到目标文件"
+        with urllib.request.urlopen(urllib.request.Request(special_file_url, headers={"Range": "bytes=0-19"}), timeout=5) as resp:
+            assert resp.getcode() == 206 and resp.read() == sample_payload[:20]
+        print("  [+] 含 #、%、空格、单引号与中文的目录及文件全链路存取通过")
+
+        # -------------------------------------------------------------
+        # 测试 7: 全局递归搜索接口 (/?q=&json) 校验
+        # -------------------------------------------------------------
+        print("\n[测试 7/8] 验证全局递归搜索接口 (/?q=&json)...")
+        with urllib.request.urlopen(f"{base_url}/?q={urllib.parse.quote('报告#final')}&json", timeout=5) as resp:
+            q_data = json.loads(resp.read().decode('utf-8'))
+            expected_rel = f"{special_dir}/{special_file}"
+            assert any(p["name"] == expected_rel for p in q_data.get("paths", [])), f"全局搜索未命中 {expected_rel}"
+        print(f"  [+] 全局递归搜索精准命中子目录文件: {expected_rel}")
+
+        # 清理特殊字符测试目录
+        with urllib.request.urlopen(urllib.request.Request(special_dir_url, method="DELETE"), timeout=5) as resp:
+            assert resp.getcode() in (200, 204)
+
+        # -------------------------------------------------------------
+        # 测试 8: 跨设备共享快贴板 (.lan-clipboard.json) 首次写入与二次覆盖校验
+        # -------------------------------------------------------------
+        print("\n[测试 8/8] 验证跨设备共享快贴板 JSON 首次写入与覆盖更新...")
+        cb_url = f"{base_url}/.lan-clipboard.json"
+        cb_v1 = json.dumps({"version": 1, "items": [{"id": "cb_1", "text": "hello", "time": 1, "sender": "桌面端"}]}).encode('utf-8')
+        cb_v2 = json.dumps({"version": 1, "items": [{"id": "cb_2", "text": "https://example.com", "time": 2, "sender": "手机端"}]}).encode('utf-8')
+        with urllib.request.urlopen(urllib.request.Request(cb_url, data=cb_v1, headers={"Content-Type": "application/json"}, method="PUT"), timeout=5) as resp:
+            assert resp.getcode() in (200, 201, 204)
+        with urllib.request.urlopen(urllib.request.Request(cb_url, data=cb_v2, headers={"Content-Type": "application/json"}, method="PUT"), timeout=5) as resp:
+            assert resp.getcode() in (200, 201, 204)
+        with urllib.request.urlopen(cb_url, timeout=5) as resp:
+            loaded = json.loads(resp.read().decode('utf-8'))
+            assert len(loaded["items"]) == 1 and loaded["items"][0]["id"] == "cb_2", "快贴板二次覆盖 PUT 失败"
+        with urllib.request.urlopen(urllib.request.Request(cb_url, method="DELETE"), timeout=5) as resp:
+            assert resp.getcode() in (200, 204)
+        print("  [+] 快贴板 JSON 读写与覆盖更新通过")
+
     print("\n" + "=" * 65)
-    print("      [OK] 全部 5 项现代化网盘与传输协议实测 100% 通过！")
+    print("      [OK] 全部 8 项现代化网盘与传输协议实测 100% 通过！")
     print("=" * 65)
 
 if __name__ == "__main__":

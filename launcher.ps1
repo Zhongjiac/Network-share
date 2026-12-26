@@ -1,4 +1,4 @@
-# ==============================================================================
+﻿# ==============================================================================
 # LAN Fast Share - Windows 原生零依赖启动器 (PowerShell 5.1/7+ 兼容)
 # 无需安装任何 Python 或第三方依赖，开箱即用满血运行
 # ==============================================================================
@@ -54,11 +54,11 @@ function Setup-FirewallRules {
         Write-Host "  [!] 核心引擎规则添加可能有告警: $r1" -ForegroundColor Yellow
     }
 
-    # 放行 TCP 5000
+    # 放行 TCP 5000-5050（含端口占用自动顺延范围）
     netsh advfirewall firewall delete rule name="LAN-Fast-Share-Port-5000" *> $null
-    $r2 = netsh advfirewall firewall add rule name="LAN-Fast-Share-Port-5000" dir=in action=allow protocol=TCP localport=5000 enable=yes profile=any description="局域网极速快传默认TCP端口"
+    $r2 = netsh advfirewall firewall add rule name="LAN-Fast-Share-Port-5000" dir=in action=allow protocol=TCP localport=5000-5050 enable=yes profile=any description="局域网极速快传TCP端口段(含自动顺延)"
     if ($LASTEXITCODE -eq 0) {
-        Write-Host "  [+] TCP 端口 5000 入站规则添加成功！" -ForegroundColor Green
+        Write-Host "  [+] TCP 端口 5000-5050 入站规则添加成功！" -ForegroundColor Green
     } else {
         Write-Host "  [!] 端口规则添加可能有告警: $r2" -ForegroundColor Yellow
     }
@@ -279,7 +279,7 @@ if (-not (Test-Path $sharedDir)) {
 }
 
 Write-Host "`n[*] 正在分析本机物理网络拓扑并过滤虚拟网卡..." -ForegroundColor Cyan
-$lanIPs = Get-PhysicalLanIPs
+$lanIPs = @(Get-PhysicalLanIPs)
 if ($lanIPs.Count -eq 0) {
     $primaryIP = "127.0.0.1"
     Write-Host "[!] 未能识别到有效的物理局域网 IP，将使用 127.0.0.1" -ForegroundColor Yellow
@@ -304,13 +304,14 @@ function Update-GuideHtml([string]$url, $candidateIPs, [int]$portNum, [string]$f
     if ($candidateIPs.Count -gt 1) {
         $items = ""
         for ($i = 1; $i -lt $candidateIPs.Count; $i++) {
-            $u = "http://" + $candidateIPs[$i].IP + ":" + $portNum
+            $u = [System.Net.WebUtility]::HtmlEncode("http://" + $candidateIPs[$i].IP + ":" + $portNum)
             $items += "<li style='margin-bottom:4px;'><a href='$u' target='_blank' style='color:#2563eb;text-decoration:none;'>$u</a></li>"
         }
         $backupHtml = "<div class='info-item' style='margin-top:12px;'><div class='info-title'>🌐 其他备用访问地址：</div><ul style='padding-left:20px;color:#475569;font-size:13px;margin-top:4px;'>$items</ul></div>"
     }
 
-    $escapedFolder = $folder.Replace('\', '/')
+    $escapedUrl = [System.Net.WebUtility]::HtmlEncode($url)
+    $escapedFolder = [System.Net.WebUtility]::HtmlEncode($folder.Replace('\', '/'))
     $htmlContent = @"
 <!DOCTYPE html>
 <html lang="zh-CN">
@@ -431,7 +432,7 @@ function Update-GuideHtml([string]$url, $candidateIPs, [int]$portNum, [string]$f
             <!-- 动态生成 100% 离线高清纯矢量 SVG 二维码 -->
         </div>
         <div class="url-box">
-            <span class="url-text" id="targetUrl">$url</span>
+            <span class="url-text" id="targetUrl">$escapedUrl</span>
             <button class="copy-btn" onclick="copyLink()">复制链接</button>
         </div>
         <div class="info-card">
@@ -461,24 +462,32 @@ function Update-GuideHtml([string]$url, $candidateIPs, [int]$portNum, [string]$f
         })();
         function copyLink() {
             var text = document.getElementById("targetUrl").innerText;
-            navigator.clipboard.writeText(text).then(function() {
-                alert("已复制链接到剪贴板！可以直接微信/QQ发给好友或在手机输入。");
-            }).catch(function() {
-                var input = document.createElement("input");
+            var fallbackCopy = function() {
+                var input = document.createElement("textarea");
                 input.value = text;
+                input.style.position = "fixed";
+                input.style.opacity = "0";
                 document.body.appendChild(input);
                 input.select();
                 document.execCommand("copy");
                 document.body.removeChild(input);
                 alert("已复制链接到剪贴板！");
-            });
+            };
+            if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+                navigator.clipboard.writeText(text).then(function() {
+                    alert("已复制链接到剪贴板！可以直接微信/QQ发给好友或在手机输入。");
+                }).catch(fallbackCopy);
+            } else {
+                fallbackCopy();
+            }
         }
     </script>
 </body>
 </html>
 "@
     try {
-        Set-Content -Path $HtmlGuideFile -Value $htmlContent -Encoding UTF8
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($HtmlGuideFile, $htmlContent, $utf8NoBom)
     } catch {}
 }
 
@@ -486,21 +495,39 @@ $helperPort = Find-AvailablePort ($port + 50)
 $localUrl = "http://127.0.0.1:$helperPort"
 $primaryUrl = "http://${primaryIP}:${port}"
 
+# 生成随机 128-bit 鉴权令牌供本机辅助服务防 CSRF
+$tokenBytes = New-Object byte[] 16
+$rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+$rng.GetBytes($tokenBytes)
+$rng.Dispose()
+$localToken = ($tokenBytes | ForEach-Object { $_.ToString("x2") }) -join ""
+
 # 动态刷新离线扫码引导页 (保证本机当前真实局域网 IP 与二维码同步)
 Update-GuideHtml -url $primaryUrl -candidateIPs $lanIPs -portNum $port -folder $sharedDir
 
-# 动态写入 Web 资产 server-info.json，供前端自动纠正 127.0.0.1 回环为真实局域网物理 IP
+# 动态写入 Web 资产 server-info.json (无 BOM UTF-8)，供前端纠正回环 IP、多网卡切换及本机辅助鉴权
 try {
+    $interfaces = @($lanIPs | ForEach-Object {
+        @{
+            name = $_.Name
+            ip = $_.IP
+            url = "http://" + $_.IP + ":$port"
+            is_primary = [bool]$_.IsPrimary
+        }
+    })
     $infoObj = @{
         primary_ip = $primaryIP
         port = $port
         helper_port = $helperPort
         primary_url = $primaryUrl
         local_url = $localUrl
+        local_token = $localToken
         all_urls = @($lanIPs | ForEach-Object { "http://" + $_.IP + ":$port" })
+        interfaces = $interfaces
     }
-    $infoJson = $infoObj | ConvertTo-Json
-    Set-Content -Path (Join-Path $WebDir "server-info.json") -Value $infoJson -Encoding UTF8
+    $infoJson = $infoObj | ConvertTo-Json -Depth 4
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText((Join-Path $WebDir "server-info.json"), $infoJson, $utf8NoBom)
 } catch {}
 
 Write-Host ("`n" + "-" * 65) -ForegroundColor DarkGray
@@ -540,9 +567,9 @@ if ($sharedDir -eq $DefaultSharedDir) {
 $helperProcess = $null
 try {
     $helperScript = Join-Path $ScriptDir 'native-helper.ps1'
-    $helperArgs = "-NoProfile -STA -ExecutionPolicy Bypass -File `"$helperScript`" -SharedDir `"$sharedDir`" -DufsPort $port -Port $helperPort -OwnerProcessId $PID"
+    $helperArgs = "-NoProfile -STA -ExecutionPolicy Bypass -File `"$helperScript`" -SharedDir `"$sharedDir`" -DufsPort $port -Port $helperPort -OwnerProcessId $PID -Token `"$localToken`""
     $helperProcess = Start-Process powershell -ArgumentList $helperArgs -PassThru -WindowStyle Hidden
-    Write-Host "[本机极速辅助]: $localUrl (已在后台就绪)" -ForegroundColor Cyan
+    Write-Host "[本机极速辅助]: $localUrl (已启用 Origin+Token 鉴权)" -ForegroundColor Cyan
 } catch { Write-Host "[提示] 本机复制入口启动失败：$_" -ForegroundColor Yellow }
 
 # 异步轮询探测端口就绪后在默认浏览器中打开 Web 页面 (最多尝试 100 次，每次 100ms)
@@ -576,6 +603,6 @@ try {
     & "$DufsExe" "$sharedDir" -A --allow-hash -b 0.0.0.0 -p $port --assets "$WebDir"
 } finally {
     if ($helperProcess -and -not $helperProcess.HasExited) {
-        try { Invoke-WebRequest -Uri "$localUrl/__local/shutdown" -Method Post -Headers @{Origin=$localUrl} -UseBasicParsing -TimeoutSec 10 | Out-Null } catch {}
+        try { Invoke-WebRequest -Uri "$localUrl/__local/shutdown" -Method Post -Headers @{ Origin = $localUrl; "X-Lan-Token" = $localToken } -UseBasicParsing -TimeoutSec 10 | Out-Null } catch {}
     }
 }

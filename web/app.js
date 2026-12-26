@@ -546,6 +546,21 @@
                 return { ok: false, error: error.message };
             }
         },
+        async revealDownload(filename) {
+            try {
+                const url = this.getUrl('/__local/reveal_download');
+                if (!url) return { ok: false };
+                const response = await fetch(url, {
+                    method: 'POST',
+                    headers: this.getHeaders(true),
+                    body: JSON.stringify({ filename })
+                });
+                if (!response.ok) return { ok: false };
+                return await response.json();
+            } catch (error) {
+                return { ok: false, error: error.message };
+            }
+        },
         async poll() {
             try {
                 const url = this.getUrl('/__local/tasks');
@@ -1849,8 +1864,18 @@
                 }
             }
             if (!await NativeDownloadQueue.send(this.filename, url, current)) return;
+            if (isBlob) {
+                /* 小文件已在网页内 100% 收齐并触发浏览器保存，保持满格进度与定位按钮 */
+                this.status = 'completed';
+                if (this.totalBytes !== null) this.receivedBytes = this.totalBytes;
+                this.savedLocation = this.savedLocation || '浏览器默认下载目录';
+                this.errorMessage = '';
+                this.speed = this.eta = 0;
+                showToast(`“${this.filename}”已完成下载，已交由浏览器保存`, 'success', 3200);
+                return;
+            }
             this.status = 'handedoff';
-            if (!isBlob && DownloadProgressSync.lastFailReason) {
+            if (DownloadProgressSync.lastFailReason) {
                 this.errorMessage = DownloadProgressSync.lastFailReason;
             }
             showToast(`“${this.filename}”已交给浏览器，请在浏览器下载列表查看结果`, 'info', 4000);
@@ -2552,7 +2577,7 @@
                         </div>
                         <div class="task-actions">
                             ${t.status === 'completed' ? `
-                                <button class="task-action-btn primary" onclick="window.TransferManager.openDownloadedFile('${t.id}')">📂 打开文件</button>
+                                ${LocalCopy.enabled ? `<button class="task-action-btn primary" onclick="window.TransferManager.revealDownloadedFile('${t.id}')">📂 打开所在位置</button>` : (t.fileHandle ? `<button class="task-action-btn primary" onclick="window.TransferManager.openDownloadedFile('${t.id}')">📂 打开文件</button>` : '')}
                                 <button class="task-action-btn" onclick="window.TransferManager.showDownloadedLocation('${t.id}')">📍 所在路径</button>
                             ` : ''}
                             ${t.status === 'interrupted' ? `<button class="task-action-btn primary" onclick="window.TransferManager.retryInterruptedDownload('${t.id}')">↻ 重新下载</button>` : ''}
@@ -2563,7 +2588,7 @@
                                 <button class="task-action-btn" onclick="window.TransferManager.useBrowserDownload('${t.id}')">使用浏览器下载</button>
                             ` : ''}
                             ${t.status === 'browser-downloading' ? '<span style="font-size:12px;color:var(--text-muted);">实时同步服务端已发送进度，暂停/取消请在浏览器下载列表操作</span>' : ''}
-                            ${t.status === 'handedoff' ? '<span>请在浏览器下载列表管理进度和查看结果</span>' : ''}
+                            ${t.status === 'handedoff' ? (LocalCopy.enabled ? `<button class="task-action-btn primary" onclick="window.TransferManager.revealDownloadedFile('${t.id}')">📂 打开所在位置</button>` : '<span>请在浏览器下载列表管理进度和查看结果</span>') : ''}
                             ${!['finishing', 'cancelling', 'resetting'].includes(t.status) ? `<button class="task-action-btn danger" onclick="window.TransferManager.cancelTask('down', '${t.id}')">${['completed', 'handedoff', 'interrupted', 'browser-downloading'].includes(t.status) ? '移除记录' : '✕ 取消'}</button>` : ''}
                         </div>
                     </div>`;
@@ -2571,19 +2596,38 @@
             }
         },
 
+        async revealDownloadedFile(id) {
+            const task = this.downloadTasks.find(t => t.id === id);
+            if (!task) return;
+            const res = await LocalCopy.revealDownload(task.filename);
+            if (res && res.ok) {
+                if (res.found) {
+                    showToast(`已在资源管理器中定位「${task.filename}」`, 'success', 2600);
+                } else {
+                    showToast(`未在默认下载目录找到「${task.filename}」，已打开下载文件夹`, 'info', 3500);
+                }
+            } else {
+                showToast('无法调用本机资源管理器，请按 Ctrl + J 打开浏览器下载列表定位', 'warning', 3500);
+            }
+        },
+
         async openDownloadedFile(id) {
             const task = this.downloadTasks.find(t => t.id === id);
             if (!task) return;
-            try {
-                if (task.fileHandle) {
+            if (LocalCopy.enabled) {
+                await this.revealDownloadedFile(id);
+                return;
+            }
+            if (task.fileHandle) {
+                try {
                     const file = await task.fileHandle.getFile();
                     const url = URL.createObjectURL(file);
                     window.open(url, '_blank');
                     setTimeout(() => URL.revokeObjectURL(url), 30000);
                     return;
-                }
-            } catch (_) { }
-            window.open(task.fileUrl, '_blank');
+                } catch (_) { }
+            }
+            showToast('请按 Ctrl + J 在浏览器下载列表点击「在文件夹中显示」', 'info', 3500);
         },
 
         showDownloadedLocation(id) {
@@ -2597,28 +2641,47 @@
 
             if (nameEl) nameEl.textContent = task.filename;
             const isCustom = task.savedLocation && task.savedLocation !== '浏览器默认下载目录';
+            const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
 
             if (detailBox) {
                 detailBox.innerHTML = `
                     <p style="margin-bottom:6px;"><strong>保存目标：</strong>${isCustom ? `本地文件夹 [${escapeHtml(task.savedLocation)}]` : '系统默认「下载」文件夹 (Downloads)'}</p>
                     <p style="margin-bottom:6px;"><strong>文件大小：</strong>${formatBytes(task.receivedBytes || task.totalBytes || 0)}</p>
-                    <p><strong>落盘状态：</strong>文件已写入，保存提交成功</p>
+                    <p><strong>状态说明：</strong>${isCustom ? '文件已直接写入本地指定目录' : '服务端已发送完毕（以浏览器下载列表为准）'}</p>
                 `;
             }
 
             if (tipBox) {
                 if (isCustom) {
                     tipBox.innerHTML = `💡 <strong>直达提示：</strong>该文件已直接流式存入您的专属本地目录 <code>${escapeHtml(task.savedLocation)}</code>，在文件资源管理器中打开该文件夹即可查看。`;
+                } else if (LocalCopy.enabled) {
+                    tipBox.innerHTML = `💡 <strong>本机直达：</strong>点击下方 <strong>「打开所在位置」</strong> 即可调用 Windows 资源管理器并自动高亮选中该文件（如您修改了保存目录，可按 <code>Ctrl + J</code> 定位）。`;
+                } else if (isMobile) {
+                    tipBox.innerHTML = `💡 <strong>手机查看位置：</strong>受浏览器安全限制，网页无法直接唤起系统文件管理器。请前往手机 <strong>「文件管理 → 下载 / Download」</strong> 目录或浏览器下载列表中查看。`;
                 } else {
-                    tipBox.innerHTML = `💡 <strong>参考 GitHub 交互：</strong>按键盘 <code>Ctrl + J</code>（Mac 上 <code>Cmd + Option + L</code>）呼出浏览器“下载内容”管理器，点击任务下方的 <strong>「在文件夹中显示」</strong> 即可由 Windows 资源管理器直接定位高亮文件！`;
+                    tipBox.innerHTML = `💡 <strong>电脑查看位置：</strong>受浏览器安全限制，网页无法直接打开其他电脑的文件管理器。请按 <code>Ctrl + J</code>（Mac 上 <code>Cmd + Option + L</code>）打开浏览器“下载内容”后点击 <strong>「在文件夹中显示」</strong>。`;
                 }
             }
 
             if (openBtn) {
-                openBtn.onclick = () => {
-                    modal.classList.remove('active');
-                    this.openDownloadedFile(id);
-                };
+                if (LocalCopy.enabled) {
+                    openBtn.style.display = '';
+                    openBtn.textContent = '📂 打开所在位置';
+                    openBtn.onclick = () => {
+                        modal.classList.remove('active');
+                        this.revealDownloadedFile(id);
+                    };
+                } else if (task.fileHandle) {
+                    openBtn.style.display = '';
+                    openBtn.textContent = '📂 浏览器中打开';
+                    openBtn.onclick = () => {
+                        modal.classList.remove('active');
+                        this.openDownloadedFile(id);
+                    };
+                } else {
+                    openBtn.style.display = 'none';
+                    openBtn.onclick = null;
+                }
             }
 
             if (modal) modal.classList.add('active');

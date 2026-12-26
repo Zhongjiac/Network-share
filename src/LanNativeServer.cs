@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -78,6 +79,17 @@ namespace LanFastShare {
 
         [DllImport("user32.dll")]
         private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern int SHGetKnownFolderPath(
+            [MarshalAs(UnmanagedType.LPStruct)] Guid rfid,
+            uint dwFlags,
+            IntPtr hToken,
+            out IntPtr pszPath
+        );
+
+        /* Windows Known Folder GUID: Downloads */
+        private static readonly Guid DownloadsFolderGuid = new Guid("374DE290-123F-4565-9164-39C4925E467B");
 
         private sealed class WindowWrapper : IWin32Window {
             private readonly IntPtr hwnd;
@@ -307,6 +319,10 @@ namespace LanFastShare {
                         LanCopyJob job;
                         if (args.ContainsKey("id") && jobs.TryGetValue(args["id"], out job)) job.cancelled = true;
                         result = new { ok = true };
+                    } else if (method == "POST" && path == "/__local/reveal_download") {
+                        var args = ParseJsonDict(json, body);
+                        string filename = args.ContainsKey("filename") ? args["filename"] : "";
+                        result = RevealDownloadedFile(filename);
                     } else if (method == "POST" && path == "/__local/shutdown") {
                         Stop();
                         result = new { ok = true };
@@ -320,6 +336,59 @@ namespace LanFastShare {
                         Reply(stream, 500, error.Message, "text/plain; charset=utf-8", matchedOrigin);
                     } catch (IOException) {}
                 }
+            }
+        }
+
+        /* ---------- 本机打开系统下载文件夹并高亮定位 ---------- */
+
+        private static string GetDownloadsFolderPath() {
+            IntPtr outPath = IntPtr.Zero;
+            try {
+                if (SHGetKnownFolderPath(DownloadsFolderGuid, 0, IntPtr.Zero, out outPath) == 0 && outPath != IntPtr.Zero) {
+                    string known = Marshal.PtrToStringUni(outPath);
+                    if (!string.IsNullOrEmpty(known) && Directory.Exists(known)) return known;
+                }
+            } catch (Exception) {
+            } finally {
+                if (outPath != IntPtr.Zero) Marshal.FreeCoTaskMem(outPath);
+            }
+            string fallback = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+            return fallback;
+        }
+
+        private static object RevealDownloadedFile(string rawFilename) {
+            if (string.IsNullOrEmpty(rawFilename) ||
+                rawFilename.IndexOf('/') >= 0 ||
+                rawFilename.IndexOf('\\') >= 0 ||
+                rawFilename.IndexOf(':') >= 0 ||
+                rawFilename.IndexOf('\0') >= 0 ||
+                rawFilename == "." || rawFilename == "..") {
+                return new { ok = false, found = false, message = "非法文件名" };
+            }
+            string safeName = Path.GetFileName(rawFilename);
+            if (string.IsNullOrEmpty(safeName) || !safeName.Equals(rawFilename, StringComparison.Ordinal)) {
+                return new { ok = false, found = false, message = "非法文件名" };
+            }
+
+            string downloadsDir = Path.GetFullPath(GetDownloadsFolderPath());
+            if (!Directory.Exists(downloadsDir)) {
+                return new { ok = false, found = false, message = "未找到系统下载目录" };
+            }
+            string prefix = downloadsDir.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            string candidate = Path.GetFullPath(Path.Combine(downloadsDir, safeName));
+            if (!candidate.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) {
+                return new { ok = false, found = false, message = "目标路径越界" };
+            }
+
+            try {
+                if (File.Exists(candidate)) {
+                    Process.Start("explorer.exe", "/select,\"" + candidate + "\"");
+                    return new { ok = true, found = true, path = candidate };
+                }
+                Process.Start("explorer.exe", "\"" + downloadsDir + "\"");
+                return new { ok = true, found = false, path = downloadsDir };
+            } catch (Exception ex) {
+                return new { ok = false, found = false, message = ex.Message };
             }
         }
 

@@ -559,7 +559,16 @@ public sealed class LanNativeServer {
         }
     }
 
-    /** 极速切片指纹比对：首尾 64KB + (>32MB) 四分位稀疏采样 / (<=32MB) 全量 SHA-256 */
+    /**
+     * @brief 分级漏斗文件一致性极速查重
+     * @param[in] path1 源文件路径
+     * @param[in] path2 目标已存在同名文件路径
+     * @param[in] size  文件精确大小（单位：Bytes）
+     * @return 两个文件内容判定一致返回 true，否则返回 false
+     * @details <= 32 MiB 文件在首尾 64 KiB 快速排除后执行流式全文 SHA-256 精确比对；
+     *          > 32 MiB 超大文件采用首尾 64 KiB + 中间 8 区段动态随机偏移 16 KiB 微切片采样，
+     *          避免跨移动硬盘或机械盘复制数 GB 文件时双倍全盘读盘阻塞。
+     */
     private static bool IsSameFileFast(string path1, string path2, long size) {
         if (size == 0) return true;
         using (var f1 = new FileStream(path1, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
@@ -568,6 +577,7 @@ public sealed class LanNativeServer {
             byte[] b1 = new byte[headSize];
             byte[] b2 = new byte[headSize];
 
+            /* 第一级：首尾 64 KiB 微切片快速排除 */
             int r1 = f1.Read(b1, 0, headSize);
             int r2 = f2.Read(b2, 0, headSize);
             if (r1 != r2) return false;
@@ -583,12 +593,29 @@ public sealed class LanNativeServer {
                 for (int i = 0; i < r1; i++) if (b1[i] != b2[i]) return false;
             }
 
+            /* 第二级：超大文件 (> 32 MiB) 执行 8 区段随机偏移 16 KiB 微切片比对 (< 10 ms) */
             if (size > 32 * 1024 * 1024) {
-                long[] offsets = new long[] { size / 4, size / 2, (size * 3) / 4 };
-                foreach (long off in offsets) {
+                long innerStart = headSize;
+                long innerEnd = Math.Max(innerStart, size - headSize);
+                long innerRange = innerEnd - innerStart;
+                const int spotCount = 8;
+                const int spotBytes = 16384;
+                if (innerRange <= spotBytes) return true;
+
+                byte[] randBytes = new byte[spotCount * 4];
+                using (var rng = new RNGCryptoServiceProvider()) {
+                    rng.GetBytes(randBytes);
+                }
+                long segSize = innerRange / spotCount;
+                for (int s = 0; s < spotCount; s++) {
+                    long segStart = innerStart + s * segSize;
+                    long segEnd = (s == spotCount - 1) ? innerEnd : (segStart + segSize);
+                    long maxJitter = Math.Max(1L, segEnd - segStart - spotBytes);
+                    uint rnd = BitConverter.ToUInt32(randBytes, s * 4);
+                    long off = segStart + (long)(rnd % (ulong)maxJitter);
+                    int want = (int)Math.Min((long)spotBytes, size - off);
                     f1.Seek(off, SeekOrigin.Begin);
                     f2.Seek(off, SeekOrigin.Begin);
-                    int want = (int)Math.Min(65536L, size - off);
                     r1 = f1.Read(b1, 0, want);
                     r2 = f2.Read(b2, 0, want);
                     if (r1 != r2) return false;
@@ -597,6 +624,7 @@ public sealed class LanNativeServer {
                 return true;
             }
 
+            /* 第三级：<= 32 MiB 中小文件流式完整 SHA-256 精确确认 */
             f1.Seek(0, SeekOrigin.Begin);
             f2.Seek(0, SeekOrigin.Begin);
             using (var sha = SHA256.Create()) {

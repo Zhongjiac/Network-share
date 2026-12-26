@@ -48,14 +48,17 @@
                 w[i] = w[i - 16] + (rotate(x, 7) ^ rotate(x, 18) ^ (x >>> 3)) + w[i - 7] +
                     (rotate(y, 17) ^ rotate(y, 19) ^ (y >>> 10));
             }
-            let [a,b,c,d,e,f,g,h] = this.state;
+            /* 每 64 Bytes 执行一次，使用 32-bit 整数运算避免临时数组与迭代器分配 */
+            const state = this.state;
+            let a = state[0] | 0, b = state[1] | 0, c = state[2] | 0, d = state[3] | 0;
+            let e = state[4] | 0, f = state[5] | 0, g = state[6] | 0, h = state[7] | 0;
             for (let i = 0; i < 64; i++) {
-                const t1 = (h + (rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i]) >>> 0;
-                const t2 = ((rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) >>> 0;
-                h=g; g=f; f=e; e=(d+t1)>>>0; d=c; c=b; b=a; a=(t1+t2)>>>0;
+                const t1 = (h + (rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i]) | 0;
+                const t2 = ((rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;
+                h = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + t2) | 0;
             }
-            const values = [a,b,c,d,e,f,g,h];
-            for (let i = 0; i < 8; i++) this.state[i] += values[i];
+            state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+            state[4] += e; state[5] += f; state[6] += g; state[7] += h;
         }
         digest() {
             const bitHigh = Math.floor(this.bytes / 0x20000000);

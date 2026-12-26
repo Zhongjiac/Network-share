@@ -96,7 +96,7 @@ function Pack-PortableZip {
         New-Item -ItemType Directory -Force -Path (Join-Path $targetRoot "web") | Out-Null
         New-Item -ItemType Directory -Force -Path (Join-Path $targetRoot "shared_files") | Out-Null
 
-        # 复制文件
+        # 复制文件（排除 qrcode_guide.html 等本机动态运行时文件）
         $coreFiles = @(
             "启动局域网快传.bat",
             "放行防火墙权限.bat",
@@ -106,8 +106,7 @@ function Pack-PortableZip {
             "launcher.ps1",
             "native-helper.ps1",
             "native-helper.cs",
-            "README.md",
-            "qrcode_guide.html"
+            "README.md"
         )
         foreach ($f in $coreFiles) {
             $srcFile = Join-Path $ScriptDir $f
@@ -117,9 +116,13 @@ function Pack-PortableZip {
             }
         }
 
-        # 复制 bin/dufs.exe 与 web/*
+        # 复制 bin/dufs.exe 与 web/*（排除运行时动态生成的 server-info.json）
         Copy-Item (Join-Path $BinDir "dufs.exe") (Join-Path $targetRoot "bin\dufs.exe") -Force
         Copy-Item (Join-Path $WebDir "*") (Join-Path $targetRoot "web\") -Recurse -Force
+        $runtimeServerInfo = Join-Path $targetRoot "web\server-info.json"
+        if (Test-Path $runtimeServerInfo) {
+            Remove-Item $runtimeServerInfo -Force -ErrorAction SilentlyContinue
+        }
         Write-Host "  [+] 打包核心引擎与现代化网盘前端资产" -ForegroundColor Gray
 
         # 占位文件
@@ -502,33 +505,35 @@ $rng.GetBytes($tokenBytes)
 $rng.Dispose()
 $localToken = ($tokenBytes | ForEach-Object { $_.ToString("x2") }) -join ""
 
-# 动态刷新离线扫码引导页 (保证本机当前真实局域网 IP 与二维码同步)
-Update-GuideHtml -url $primaryUrl -candidateIPs $lanIPs -portNum $port -folder $sharedDir
+if (-not $dryRun) {
+    # 动态刷新离线扫码引导页 (保证本机当前真实局域网 IP 与二维码同步)
+    Update-GuideHtml -url $primaryUrl -candidateIPs $lanIPs -portNum $port -folder $sharedDir
 
-# 动态写入 Web 资产 server-info.json (无 BOM UTF-8)，供前端纠正回环 IP、多网卡切换及本机辅助鉴权
-try {
-    $interfaces = @($lanIPs | ForEach-Object {
-        @{
-            name = $_.Name
-            ip = $_.IP
-            url = "http://" + $_.IP + ":$port"
-            is_primary = [bool]$_.IsPrimary
+    # 动态写入 Web 资产 server-info.json (无 BOM UTF-8)，供前端纠正回环 IP、多网卡切换及本机辅助鉴权
+    try {
+        $interfaces = @($lanIPs | ForEach-Object {
+            @{
+                name = $_.Name
+                ip = $_.IP
+                url = "http://" + $_.IP + ":$port"
+                is_primary = [bool]$_.IsPrimary
+            }
+        })
+        $infoObj = @{
+            primary_ip = $primaryIP
+            port = $port
+            helper_port = $helperPort
+            primary_url = $primaryUrl
+            local_url = $localUrl
+            local_token = $localToken
+            all_urls = @($lanIPs | ForEach-Object { "http://" + $_.IP + ":$port" })
+            interfaces = $interfaces
         }
-    })
-    $infoObj = @{
-        primary_ip = $primaryIP
-        port = $port
-        helper_port = $helperPort
-        primary_url = $primaryUrl
-        local_url = $localUrl
-        local_token = $localToken
-        all_urls = @($lanIPs | ForEach-Object { "http://" + $_.IP + ":$port" })
-        interfaces = $interfaces
-    }
-    $infoJson = $infoObj | ConvertTo-Json -Depth 4
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText((Join-Path $WebDir "server-info.json"), $infoJson, $utf8NoBom)
-} catch {}
+        $infoJson = $infoObj | ConvertTo-Json -Depth 4
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText((Join-Path $WebDir "server-info.json"), $infoJson, $utf8NoBom)
+    } catch {}
+}
 
 Write-Host ("`n" + "-" * 65) -ForegroundColor DarkGray
 Write-Host "[访问网址]: " -NoNewline -ForegroundColor White

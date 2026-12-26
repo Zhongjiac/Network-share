@@ -94,6 +94,8 @@ def main():
             assert "192.168.3.49" not in app_js, "app.js 不应包含硬编码私人回退 IP"
             assert "window.DUFS_INDEX_DATA" in app_js, "app.js 应读取 DUFS_INDEX_DATA"
             assert "verifyResumePrefix" in app_js, "app.js 应包含断点续传前缀指纹校验"
+            assert "ownsTarget" in app_js, "app.js 应包含断点任务归属隔离保护"
+            assert "reconcileAfterReload" in app_js, "app.js 应包含跨刷新落盘自动对账机制"
             assert "SharedClipboard" in app_js, "app.js 应包含跨设备共享快贴板"
             print("  [+] 核心脚本 app.js 关键加固与升级项检查通过 (HTTP 200)")
 

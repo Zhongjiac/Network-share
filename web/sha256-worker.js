@@ -1,5 +1,5 @@
-/* 独立 Worker 中分块读取，普通局域网 HTTP 下也能计算 SHA-256。 */
-importScripts('sha256.js');
+/* 独立常驻 Worker 中异步分块读取（步长 4 MiB），普通局域网 HTTP 下也能高速计算 SHA-256。 */
+importScripts('sha256.js?v=20261226_v17');
 self.onmessage = async event => {
     try {
         const file = event.data;

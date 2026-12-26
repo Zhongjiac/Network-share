@@ -1200,6 +1200,7 @@ body {
 .task-badge-status.choosing,
 .task-badge-status.awaiting-save,
 .task-badge-status.pausing,
+.task-badge-status.interrupted,
 .task-badge-status.resetting { background: var(--warning-light); color: var(--warning); }
 .task-badge-status.finishing { background: var(--primary-light); color: var(--primary); }
 .task-badge-status.handedoff,
@@ -1221,7 +1222,8 @@ body {
     transition: width 0.2s ease;
 }
 .task-progress-bar.completed { background: var(--success); }
-.task-progress-bar.paused { background: var(--warning); }
+.task-progress-bar.paused,
+.task-progress-bar.interrupted { background: var(--warning); }
 .task-progress-bar.error { background: var(--danger); }
 
 .task-meta-row {

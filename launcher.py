@@ -560,11 +560,11 @@ def pack_portable():
         "launcher.ps1",
         "native-helper.ps1",
         "native-helper.cs",
-        "README.md",
-        "qrcode_guide.html"
+        "README.md"
     ]
 
     include_dirs = ["bin", "web"]
+    excluded_rel_paths = {"web/server-info.json"}
 
     with zipfile.ZipFile(zip_path, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for fname in required_files:
@@ -580,6 +580,8 @@ def pack_portable():
                 for item in dir_path.rglob("*"):
                     if item.is_file():
                         rel = item.relative_to(SCRIPT_DIR)
+                        if rel.as_posix() in excluded_rel_paths:
+                            continue
                         arcname = f"{root_folder_name}/{rel.as_posix()}"
                         zf.write(item, arcname)
                         print(f"  [+] 打包资源: {rel.as_posix()}")
@@ -629,7 +631,8 @@ def main():
     else:
         shared_dir = DEFAULT_SHARED_DIR
 
-    shared_dir.mkdir(parents=True, exist_ok=True)
+    if not dry_run:
+        shared_dir.mkdir(parents=True, exist_ok=True)
 
     # 3. 智能获取本机物理局域网 IP
     print("\n[*] 正在分析本机物理网络拓扑并过滤虚拟网卡...")
@@ -665,25 +668,24 @@ def main():
         for item in lan_ips
     ]
 
-    # 动态写入 Web 资产 server-info.json，供前端纠正回环 IP、多网卡切换及本机辅助鉴权
-    try:
-        server_info = {
-            "primary_ip": primary_ip,
-            "port": port,
-            "helper_port": helper_port,
-            "primary_url": primary_url,
-            "local_url": local_url,
-            "local_token": local_token,
-            "all_urls": all_urls,
-            "interfaces": interfaces
-        }
-        (WEB_DIR / "server-info.json").write_text(json.dumps(server_info, indent=2), encoding="utf-8")
-    except Exception:
-        pass
-
-    # 5. 获取二维码矩阵并生成本地 HTML 扫码引导页 (纯矢量 SVG 离线可用)
+    # 5. 获取二维码矩阵；仅在非自检模式下落盘 server-info.json 与本地扫码引导页，避免干扰运行中实例
     matrix = get_qr_matrix(primary_url)
-    generate_guide_html(primary_url, all_urls, shared_dir, HTML_GUIDE_FILE, matrix)
+    if not dry_run:
+        try:
+            server_info = {
+                "primary_ip": primary_ip,
+                "port": port,
+                "helper_port": helper_port,
+                "primary_url": primary_url,
+                "local_url": local_url,
+                "local_token": local_token,
+                "all_urls": all_urls,
+                "interfaces": interfaces
+            }
+            (WEB_DIR / "server-info.json").write_text(json.dumps(server_info, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+        generate_guide_html(primary_url, all_urls, shared_dir, HTML_GUIDE_FILE, matrix)
 
     # 6. 显示终端半块字符二维码与信息面板
     print("\n" + "-" * 65)

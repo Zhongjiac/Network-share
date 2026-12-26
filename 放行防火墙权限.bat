@@ -5,7 +5,7 @@ cd /d "%~dp0"
 where python >nul 2>&1
 if %ERRORLEVEL% equ 0 (
     python "%~dp0launcher.py" --setup-firewall
-    goto :end
+    if not errorlevel 9009 goto :end
 )
 
 if exist "%LOCALAPPDATA%\Programs\Python\Python314\python.exe" (

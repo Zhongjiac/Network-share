@@ -65,9 +65,12 @@ namespace LanFastShare {
         public readonly object gate = new object();
 
         /**
-         * @brief 安全关闭底层顺序写文件流并清空内存乱序缓存
+         * @brief 安全关闭底层顺序写文件流并清空内存乱序缓存（归还标准分片缓冲池）
          */
         public void CloseWriterLocked() {
+            foreach (KeyValuePair<long, byte[]> kv in pendingChunks) {
+                DownloadProgressServer.ReturnChunkBuffer(kv.Value);
+            }
             pendingChunks.Clear();
             pendingBytes = 0;
             if (writer != null) {
@@ -92,6 +95,10 @@ namespace LanFastShare {
         private const int LargeDownloadSendBufferBytes = 4 * 1024 * 1024;
         /** 大文件并行分片上传连接内核 TCP 接收缓冲区大小，单位：Bytes（4 MiB） */
         private const int LargeUploadReceiveBufferBytes = 4 * 1024 * 1024;
+        /** 标准并发上传分片大小（纳入缓冲池复用以消除 .NET LOH 重复分配），单位：Bytes（8 MiB） */
+        private const int StandardUploadChunkBytes = 8 * 1024 * 1024;
+        /** 标准 8 MiB 分片缓冲池最大驻留块数（上限 12 块 = 96 MiB） */
+        private const int MaxPooledChunkBuffers = 12;
         /** 单个并发上传分片最大允许字节数，单位：Bytes（64 MiB） */
         private const long MaxUploadChunkBytes = 64L * 1024 * 1024;
         /** 单个会话乱序待落盘内存缓冲背压上限，单位：Bytes（96 MiB） */
@@ -101,6 +108,46 @@ namespace LanFastShare {
         /** 触发放大 TCP 发送缓冲区的文件正文阈值，单位：Bytes（256 KiB） */
         private const int LargeDownloadThresholdBytes = 256 * 1024;
         private const int MaxHistoryEntries = 200;
+
+        private static readonly ConcurrentBag<byte[]> chunkBufferPool = new ConcurrentBag<byte[]>();
+        private static int pooledChunkCount;
+
+        /**
+         * @brief 从缓冲池租借上传分片字节数组（标准 8 MiB 优先复用池化 LOH 块）
+         * @param[in] length 请求体精确字节长度，单位：Bytes
+         * @return 长度等于 length 的字节数组
+         */
+        internal static byte[] RentChunkBuffer(int length) {
+            if (length == StandardUploadChunkBytes) {
+                byte[] pooled;
+                if (chunkBufferPool.TryTake(out pooled)) {
+                    Interlocked.Decrement(ref pooledChunkCount);
+                    return pooled;
+                }
+            }
+            return new byte[length];
+        }
+
+        /**
+         * @brief 归还已落盘或已丢弃的标准 8 MiB 分片缓冲区至全局复用池
+         * @param[in] buffer 待归还字节数组（调用方归还后不得再读写该引用）
+         */
+        internal static void ReturnChunkBuffer(byte[] buffer) {
+            if (buffer == null || buffer.Length != StandardUploadChunkBytes) return;
+            int after = Interlocked.Increment(ref pooledChunkCount);
+            if (after <= MaxPooledChunkBuffers) {
+                chunkBufferPool.Add(buffer);
+            } else {
+                Interlocked.Decrement(ref pooledChunkCount);
+            }
+        }
+
+        private static void ClearChunkBufferPool() {
+            byte[] item;
+            while (chunkBufferPool.TryTake(out item)) {
+                Interlocked.Decrement(ref pooledChunkCount);
+            }
+        }
 
         private readonly string sharedRoot;
         private readonly string sharedPrefix;
@@ -155,6 +202,7 @@ namespace LanFastShare {
             stopped = true;
             try { listener.Stop(); } catch (Exception) {}
             CleanupAllUploadSessions();
+            ClearChunkBufferPool();
         }
 
         private void AcceptLoop() {
@@ -606,8 +654,13 @@ namespace LanFastShare {
             bool keepAlive,
             ref bool receiveBufferExpanded
         ) {
-            string uploadId = query.ContainsKey("id") ? query["id"] : "";
-            string offsetStr = query.ContainsKey("offset") ? query["offset"] : "";
+            /* 优先读取固定 URL 模式的请求头（命中 OPTIONS 预检缓存），同时向下兼容原 URL Query 参数 */
+            string uploadId = (headers.ContainsKey("X-Upload-Id") && !string.IsNullOrEmpty(headers["X-Upload-Id"]))
+                ? headers["X-Upload-Id"].Trim()
+                : (query.ContainsKey("id") ? query["id"] : "");
+            string offsetStr = (headers.ContainsKey("X-Chunk-Offset") && !string.IsNullOrEmpty(headers["X-Chunk-Offset"]))
+                ? headers["X-Chunk-Offset"].Trim()
+                : (query.ContainsKey("offset") ? query["offset"] : "");
             long offset;
             long contentLength;
 
@@ -649,9 +702,11 @@ namespace LanFastShare {
 
             int prevTimeout = client.ReceiveTimeout;
             bool bodyCompleted = false;
+            byte[] chunkData = null;
+            bool bufferTransferred = false;
             try {
                 client.ReceiveTimeout = 60000;
-                byte[] chunkData = new byte[(int)contentLength];
+                chunkData = RentChunkBuffer((int)contentLength);
                 int received = 0;
                 while (received < chunkData.Length) {
                     if (stopped || session.aborted) {
@@ -682,8 +737,10 @@ namespace LanFastShare {
                         byte[] existing;
                         if (session.pendingChunks.TryGetValue(offset, out existing)) {
                             session.pendingBytes -= existing.Length;
+                            ReturnChunkBuffer(existing);
                         }
                         session.pendingChunks[offset] = chunkData;
+                        bufferTransferred = true;
                         session.pendingBytes += chunkData.Length;
                     }
                     Interlocked.Exchange(ref session.lastActiveTicks, DateTime.UtcNow.Ticks);
@@ -701,6 +758,9 @@ namespace LanFastShare {
                 WriteJson(stream, 200, "OK", "{\"ok\":true,\"written\":" + contentLength + "}", allowOrigin, keepAlive);
                 return true;
             } finally {
+                if (!bufferTransferred && chunkData != null) {
+                    ReturnChunkBuffer(chunkData);
+                }
                 try { client.ReceiveTimeout = prevTimeout; } catch (Exception) {}
                 bool shouldDeleteTemp = false;
                 lock (session.gate) {
@@ -738,11 +798,18 @@ namespace LanFastShare {
                         targetWriter = session.writer;
                     }
 
-                    /* 严格顺序写入，无 Seek、无 VDL 零填充，对 HDD 最友好 */
-                    targetWriter.Write(nextData, 0, nextData.Length);
+                    int writtenLen = nextData.Length;
+                    try {
+                        /* 严格顺序写入，无 Seek、无 VDL 零填充，对 HDD 最友好 */
+                        targetWriter.Write(nextData, 0, writtenLen);
+                    } finally {
+                        byte[] toReturn = nextData;
+                        nextData = null;
+                        ReturnChunkBuffer(toReturn);
+                    }
 
                     lock (session.gate) {
-                        session.nextWriteOffset += nextData.Length;
+                        session.nextWriteOffset += writtenLen;
                         Interlocked.Exchange(ref session.lastActiveTicks, DateTime.UtcNow.Ticks);
                         Monitor.PulseAll(session.gate);
                     }
@@ -1138,7 +1205,7 @@ namespace LanFastShare {
             sb.Append("Access-Control-Allow-Origin: ").Append(allowOrigin).Append("\r\n");
             sb.Append("Vary: Origin\r\n");
             sb.Append("Access-Control-Allow-Methods: GET, HEAD, POST, PUT, OPTIONS\r\n");
-            sb.Append("Access-Control-Allow-Headers: Range, If-Range, Content-Type\r\n");
+            sb.Append("Access-Control-Allow-Headers: Range, If-Range, Content-Type, X-Upload-Id, X-Chunk-Offset\r\n");
             sb.Append("Access-Control-Expose-Headers: Content-Length, Content-Range, ETag, Last-Modified\r\n");
             sb.Append("Access-Control-Max-Age: 600\r\n");
         }
@@ -1156,7 +1223,7 @@ namespace LanFastShare {
             AppendCorsHeaders(sb, allowOrigin);
             if (keepAlive) {
                 sb.Append("Connection: keep-alive\r\n");
-                sb.Append("Keep-Alive: timeout=15, max=100\r\n\r\n");
+                sb.Append("Keep-Alive: timeout=15, max=2000\r\n\r\n");
             } else {
                 sb.Append("Connection: close\r\n\r\n");
             }

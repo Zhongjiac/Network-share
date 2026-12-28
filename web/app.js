@@ -267,6 +267,17 @@
     }
 
     /**
+     * @brief 判断当前客户端是否应启用多路并发分片上传通道
+     * @details 手机与平板设备均采用闪存存储（零寻道开销）且易受无线空口单 TCP 流窗口限制，适合 4 路并发分片；
+     *          桌面端电脑可能从机械硬盘（HDD）读取大镜像文件，使用同源单流顺序 PUT 直传可保持内核纯顺序预读并消除跨域预检，跑满有线千兆链路。
+     * @return {boolean} 移动端或平板返回 true，桌面端返回 false
+     */
+    function shouldUseParallelUpload() {
+        if (isMobileDevice()) return true;
+        return navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1;
+    }
+
+    /**
      * @brief 利用现代浏览器原生 Web Streams API (DecompressionStream) 解析 ZIP 目录树
      * @param {File} file 待解压的 ZIP 压缩包
      * @return {Promise<File[]>} 包含相对路径的解压文件对象列表
@@ -1099,8 +1110,8 @@
         executeTransfer(generation) {
             if (!this.isCurrent(generation)) return;
             const offset = this.serverOffset;
-            /* >= 32 MiB 的全新上传优先走 4 路并发分片按偏移直写，突破手机浏览器单 TCP 流上限 */
-            if (offset === 0 && this.totalBytes >= 32 * 1024 * 1024) {
+            /* 移动端/平板 >= 32 MiB 全新上传走 4 路并发分片突破无线单流上限；桌面端走同源单流顺序 PUT 保护 HDD 顺序读并跑满有线千兆 */
+            if (offset === 0 && this.totalBytes >= 32 * 1024 * 1024 && shouldUseParallelUpload()) {
                 this.executeParallelTransfer(generation);
                 return;
             }
@@ -1197,8 +1208,10 @@
                     if (this.parallelXhrs) this.parallelXhrs.delete(xhr);
                 };
 
-                /* 采用标准 CORS Simple Request（POST + text/plain），消除每片跨域 OPTIONS 预检停顿 */
-                xhr.open('POST', `${base}/__ul/chunk?id=${encodeURIComponent(uploadId)}&offset=${chunk.start}`, true);
+                /* 使用固定 URL + 自定义偏移请求头，使浏览器 Access-Control-Max-Age 预检缓存 100% 命中（整文件仅 1 次 OPTIONS） */
+                xhr.open('POST', `${base}/__ul/chunk`, true);
+                xhr.setRequestHeader('X-Upload-Id', uploadId);
+                xhr.setRequestHeader('X-Chunk-Offset', String(chunk.start));
                 xhr.upload.onprogress = (ev) => {
                     if (!this.isCurrent(generation)) return;
                     armIdle();
@@ -1223,8 +1236,8 @@
                 xhr.onabort = () => { cleanup(); reject(new Error('ABORTED')); };
                 armIdle();
                 try {
-                    const rawSlice = this.file.slice(chunk.start, chunk.end);
-                    xhr.send(new Blob([rawSlice], { type: 'text/plain' }));
+                    /* 直接使用三参数原生切片，避免外层嵌套 new Blob 引发 Chromium ERR_BLOB_REFERENCED_BLOB_BROKEN 竞态 */
+                    xhr.send(this.file.slice(chunk.start, chunk.end, 'text/plain'));
                 } catch (err) {
                     cleanup();
                     reject(err);
